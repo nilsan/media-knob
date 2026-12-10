@@ -202,3 +202,10 @@ A small red battery icon appears at the top when the battery is low.
 - **Battery reading is uncalibrated.** The ADC on this chip has no
   calibration yet, so the battery % (and the low-battery icon) is an
   estimate.
+
+## License
+
+[MPL-2.0](LICENSE), except `components/i2s_audio/`, a modified copy of
+ESPHome's component, which keeps [ESPHome's license](components/i2s_audio/LICENSE)
+(C++ GPL-3.0, Python MIT). ESPHome itself is GPL-3.0 for its C++ code, so
+compiled firmware falls under the GPL-3.0.
