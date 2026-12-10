@@ -17,6 +17,8 @@ constexpr uint32_t COL_TEXT = 0xF4F1EC;
 constexpr uint32_t COL_MUTED = 0x9A968F;
 constexpr uint32_t COL_ACCENT = 0x1ED760;  // Spotify green: ring while turning
 constexpr uint32_t COL_RING_IDLE = 0xF4F1EC;
+constexpr uint32_t COL_LOW = 0xFF5A36;     // low battery
+constexpr uint32_t COL_MID = 0xF5B638;     // battery getting low (amber)
 constexpr uint32_t COL_MODE_OFF = 0x6E6C75;   // shuffle/repeat off
 constexpr int LIST_ROWS = 5;                   // visible rows, current in the middle
 constexpr int PROGRESS_SCALE = 1000;
@@ -33,6 +35,9 @@ struct Ui {
   lv_obj_t *playlist{nullptr}, *battery{nullptr}, *progress{nullptr};
   lv_obj_t *shuffle{nullptr}, *repeat{nullptr};
   lv_obj_t *list{nullptr}, *list_title{nullptr}, *list_count{nullptr};
+  lv_obj_t *batt{nullptr}, *batt_pct{nullptr}, *batt_unit{nullptr}, *batt_bar{nullptr};
+  lv_obj_t *batt_status{nullptr}, *batt_detail{nullptr};
+  bool batt_open{false};
   lv_obj_t *list_rows[LIST_ROWS]{};
   int title_chars{28}, artist_chars{34};
   int progress_shown{-2};
@@ -210,6 +215,33 @@ inline void close_picker() {
   Ui &u = ui();
   u.picker_open = false;
   set_hidden(u.picker, true);
+}
+
+// ------------------------------------------------------------ battery panel
+inline void render_batt_panel(float volts, int low_pct) {
+  Ui &u = ui();
+  if (u.batt == nullptr) return;
+  const BatteryView v = battery_view(volts, low_pct);
+  const bool level = v.pct >= 0;
+  set_hidden(u.batt_pct, !level);
+  set_hidden(u.batt_unit, !level);
+  set_hidden(u.batt_bar, !level);
+  if (level) {
+    char buf[8];
+    std::snprintf(buf, sizeof buf, "%d", v.pct);
+    set_text(u.batt_pct, buf);
+    lv_bar_set_value(u.batt_bar, v.pct, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(u.batt_bar, lv_color_hex(v.low ? COL_LOW : v.mid ? COL_MID : COL_ACCENT), LV_PART_INDICATOR);
+  }
+  set_text(u.batt_status, v.status);
+  set_text_color(u.batt_status, v.low ? COL_LOW : 0xF4F1EC);
+  set_text(u.batt_detail, v.detail);
+}
+
+inline void show_batt_panel(bool open) {
+  Ui &u = ui();
+  u.batt_open = open;
+  set_hidden(u.batt, !open);
 }
 
 // ------------------------------------------------------------ browse list

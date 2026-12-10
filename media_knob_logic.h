@@ -576,8 +576,9 @@ inline uint8_t ring_opa(uint32_t since_turn_ms, uint32_t hold_ms, uint32_t fade_
 // ---------------------------------------------------------------- battery
 // Rough Li-ion open-circuit curve (cell volts -> %), linear in between.
 // The board's battery_voltage reads the supply rail (empirically scaled, see
-// common/board.yaml): the cell voltage on battery (<= ~4.2 V), ~4.4 V on USB.
-constexpr float USB_VOLTS = 4.3f;
+// common/board.yaml): the cell voltage on battery (<= ~4.2 V), 4.36-4.42 V
+// on USB. The limit sits midway.
+constexpr float USB_VOLTS = 4.27f;
 
 inline bool on_usb(float volts) { return volts > USB_VOLTS; }
 
@@ -601,6 +602,40 @@ inline int battery_pct(float volts) {
 // "Battery low" with hysteresis: on below `low_pct`, off again only at
 // `low_pct + hyst` or more, or at once on USB. Unknown readings keep the
 // current state.
+// What the swipe-down battery panel shows for a battery_voltage reading.
+struct BatteryView {
+  bool known{false};  // a reading exists
+  bool usb{false};    // on USB power: the cell is not measured
+  int pct{-1};        // 0..100 on battery, -1 otherwise
+  bool low{false};    // below the low threshold (red bar)
+  bool mid{false};    // below 2 x the low threshold (amber bar)
+  std::string status, detail;
+};
+
+inline BatteryView battery_view(float volts, int low_pct) {
+  BatteryView v;
+  if (std::isnan(volts) || volts <= 0.5f) {
+    v.status = "Battery unknown";
+    v.detail = "No reading yet";
+    return v;
+  }
+  v.known = true;
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%.2f V", volts);
+  if (on_usb(volts)) {
+    v.usb = true;
+    v.status = "On USB power";
+    v.detail = "Level shows when unplugged";
+    return v;
+  }
+  v.pct = battery_pct(volts);
+  v.low = v.pct < low_pct;
+  v.mid = !v.low && v.pct < 2 * low_pct;
+  v.status = v.low ? "Battery low" : "On battery";
+  v.detail = buf;
+  return v;
+}
+
 class BatteryAlarm {
  public:
   // Returns the (possibly new) state.

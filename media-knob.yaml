@@ -82,8 +82,10 @@ substitutions:
   title_chars: "28"
   artist_chars: "34"
 
-  # Battery icon below this charge (uncalibrated voltage, see docs)
+  # Battery icon (and red panel bar) below this charge
   battery_low_pct: "20"
+  # Swipe-down battery panel closes by itself after this
+  batt_timeout: 8s
 
   # Swipe-up playlist list: rows, idle close, reuse a fetched list this long
   list_max: "20"
@@ -135,6 +137,12 @@ esphome:
           u.vol_label = id(vol_label);
           u.icon = id(lbl_icon);
           u.picker = id(picker);
+          u.batt = id(batt_panel);
+          u.batt_pct = id(batt_pct);
+          u.batt_unit = id(batt_unit);
+          u.batt_bar = id(batt_bar);
+          u.batt_status = id(batt_status);
+          u.batt_detail = id(batt_detail);
           u.pick_prev = id(pick_prev);
           u.pick_cur = id(pick_cur);
           u.pick_next = id(pick_next);
@@ -218,6 +226,8 @@ sensor:
             ESP_LOGI("media_knob", "Battery %s: %.2f V (~%d %%)",
                      low ? "low" : "ok", x, battery_pct(x));
           if (id(ui_ready)) render_battery(low);
+          if (id(ui_ready) && ui().batt_open)
+            render_batt_panel(x, ${battery_low_pct});
           // HA entities: % (unknown on USB) and USB power
           const bool usb = on_usb(x);
           const int pct = battery_pct(x);
@@ -316,6 +326,10 @@ script:
             return;
           }
           id(wake).execute();
+          if (ui().batt_open) {  // a turn only closes the battery panel
+            id(batt_close).execute();
+            return;
+          }
           const uint32_t now = millis();
           Ui &u = ui();
           Player &p = player();
@@ -421,17 +435,28 @@ script:
       - script.execute: src_play_pause
       - script.execute: refresh_soon
 
+  # Skip: the confirm click twice, so it feels different from play/pause.
+  - id: haptic_skip
+    mode: restart
+    then:
+      - drv2605.play_sequence:
+          id: haptic
+          effects:
+            - ${haptic_confirm_effect}
+            - wait: 80ms
+            - ${haptic_confirm_effect}
+
   - id: do_next
     then:
       - lambda: id(icon_flash).execute(LV_SYMBOL_NEXT);
-      - script.execute: haptic_confirm
+      - script.execute: haptic_skip
       - script.execute: src_next
       - script.execute: refresh_soon
 
   - id: do_prev
     then:
       - lambda: id(icon_flash).execute(LV_SYMBOL_PREV);
-      - script.execute: haptic_confirm
+      - script.execute: haptic_skip
       - script.execute: src_previous
       - script.execute: refresh_soon
 
@@ -491,6 +516,28 @@ script:
           render_track(p);
           id(src_select).execute(name);
       - script.execute: haptic_confirm
+
+  # ---- swipe-down battery panel
+  - id: batt_open
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          render_batt_panel(id(battery_voltage).state, ${battery_low_pct});
+          show_batt_panel(true);
+      - script.execute: haptic_confirm
+      - script.execute: batt_timer
+
+  - id: batt_close
+    then:
+      - script.stop: batt_timer
+      - lambda: |-
+          if (media_knob::ui().batt_open) media_knob::show_batt_panel(false);
+
+  - id: batt_timer
+    mode: restart
+    then:
+      - delay: ${batt_timeout}
+      - script.execute: batt_close
 
   # ---- swipe-up playlist list (media_player.browse_media)
   - id: list_open
@@ -1088,6 +1135,10 @@ lvgl:
               - lambda: |-
                   if (!id(ui_ready) || millis() < id(swallow_until)) return;
                   if (id(gesture_seen)) return;
+                  if (media_knob::ui().batt_open) {
+                    id(batt_close).execute();
+                    return;
+                  }
                   if (media_knob::browser().open) {
                     id(list_choose).execute();
                     return;
@@ -1107,6 +1158,10 @@ lvgl:
                   if (!id(ui_ready) || millis() < id(swallow_until)) return;
                   if (id(gesture_seen)) return;
                   id(tap_wait).stop();
+                  if (media_knob::ui().batt_open) {
+                    id(batt_close).execute();
+                    return;
+                  }
                   if (media_knob::browser().open) return;
                   if (media_knob::ui().picker_open) {
                     id(picker_timer).stop();
@@ -1120,6 +1175,10 @@ lvgl:
                   ESP_LOGI("gesture", "Swipe up");
                   if (!id(ui_ready) || millis() < id(swallow_until)) return;
                   id(tap_wait).stop();
+                  if (media_knob::ui().batt_open) {
+                    id(batt_close).execute();
+                    return;
+                  }
                   if (media_knob::browser().open || media_knob::ui().picker_open)
                     return;
                   id(list_open).execute();
@@ -1129,17 +1188,27 @@ lvgl:
                   ESP_LOGI("gesture", "Swipe down");
                   if (!id(ui_ready) || millis() < id(swallow_until)) return;
                   id(tap_wait).stop();
-                  if (media_knob::ui().picker_open) {
+                  using namespace media_knob;
+                  if (ui().batt_open) {
+                    id(batt_close).execute();
+                  } else if (ui().picker_open) {
                     id(picker_timer).stop();
-                    media_knob::close_picker();
+                    close_picker();
+                  } else if (browser().open) {
+                    id(list_close).execute();
+                  } else {
+                    id(batt_open).execute();
                   }
-                  id(list_close).execute();
             on_swipe_left:
               - lambda: |-
                   id(gesture_seen) = true;
                   ESP_LOGI("gesture", "Swipe left");
                   if (!id(ui_ready) || millis() < id(swallow_until)) return;
                   id(tap_wait).stop();
+                  if (media_knob::ui().batt_open) {
+                    id(batt_close).execute();
+                    return;
+                  }
                   if (media_knob::browser().open || media_knob::ui().picker_open)
                     return;
                   id(do_next).execute();
@@ -1149,9 +1218,92 @@ lvgl:
                   ESP_LOGI("gesture", "Swipe right");
                   if (!id(ui_ready) || millis() < id(swallow_until)) return;
                   id(tap_wait).stop();
+                  if (media_knob::ui().batt_open) {
+                    id(batt_close).execute();
+                    return;
+                  }
                   if (media_knob::browser().open || media_knob::ui().picker_open)
                     return;
                   id(do_prev).execute();
+        # Battery panel (swipe down from the now-playing view)
+        - obj:
+            id: batt_panel
+            align: CENTER
+            width: 360
+            height: 360
+            radius: 180
+            bg_color: 0x000000
+            bg_opa: 92%
+            border_width: 0
+            clickable: false
+            hidden: true
+            widgets:
+              - label:
+                  align: CENTER
+                  y: -96
+                  text: "BATTERY"
+                  text_font: f_small
+                  text_color: 0x9A968F
+                  text_letter_space: 2
+              # Number and % in a centred row, whatever the digit count
+              - obj:
+                  align: CENTER
+                  y: -30
+                  width: SIZE_CONTENT
+                  height: SIZE_CONTENT
+                  bg_opa: TRANSP
+                  border_width: 0
+                  pad_all: 0
+                  clickable: false
+                  scrollable: false
+                  layout:
+                    type: flex
+                    flex_flow: ROW
+                    flex_align_main: CENTER
+                    flex_align_cross: END
+                    flex_align_track: END
+                    pad_column: 4
+                  widgets:
+                    - label:
+                        id: batt_pct
+                        text: "0"
+                        text_font: f_vol
+                        text_color: 0xF4F1EC
+                    - label:
+                        id: batt_unit
+                        text: "%"
+                        text_font: f_title
+                        text_color: 0x9A968F
+                        pad_bottom: 12
+              - bar:
+                  id: batt_bar
+                  align: CENTER
+                  y: 32
+                  width: 180
+                  height: 12
+                  min_value: 0
+                  max_value: 100
+                  value: 0
+                  bg_color: 0x2A2E33
+                  bg_opa: cover
+                  radius: 6
+                  indicator:
+                    bg_color: 0x1ED760
+                    radius: 6
+              - label:
+                  id: batt_status
+                  align: CENTER
+                  y: 70
+                  text: ""
+                  text_font: f_artist
+                  text_color: 0xF4F1EC
+              - label:
+                  id: batt_detail
+                  align: CENTER
+                  y: 98
+                  text: ""
+                  text_font: f_small
+                  text_color: 0x9A968F
         # Boot screen, on top of everything until the first player state
         # arrives from Home Assistant (hidden by render_track).
         - obj:

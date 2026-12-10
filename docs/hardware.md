@@ -65,7 +65,7 @@ Notes:
 - Encoder direction depends on the A/B order. VND uses A=6/B=7; the schematic net names are swapped (EC1_A=7).
 - Power: TP4055 charger, side switch (left = on) selects battery vs. off; with USB plugged in the "5V" rail is VBUS through a diode.
   The ADC on GPIO55 therefore reads the system rail: about VBAT on battery, about 4.6-5 V on USB. There is no charge-status GPIO.
-- The USB-C port is orientation-sensitive (vendor): one orientation is the ESP32 native USB, the other goes to a pass-through (USB_DP2/DN2).
+- The USB-C port is orientation-sensitive (vendor, and **verified**): one orientation is the ESP32 native USB, the other goes to a pass-through (USB_DP2/DN2). Flipped, the knob still gets power and charges, but the computer sees no USB device. A charge-only cable gives the same symptom.
 
 
 ## Battery ADC

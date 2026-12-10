@@ -70,9 +70,10 @@ The device exposes nothing new to HA beyond the shared board entities.
 |---|---|
 | Knob | Volume ±`volume_step` (2 %) per detent. The ring turns green and brighter, and the % appears in the middle. Both stay translucent so the album art shows through: the ring at most `ring_active_opa` (128/255, 50 %), the % bubble background `bubble_bg_opa` (45 %) and its digits `bubble_text_opa` (65 %). End-stop bump (`haptic_limit`) at 0 % and at `volume_max`. No tick per detent: the encoder clicks by itself. |
 | Tap | Play/pause, after a `double_tap_window` (320 ms) wait. Confirm click. A pause symbol stays on while paused. |
-| Double tap | Next track. Confirm click. |
-| Swipe left / right | Next / previous track. Confirm click. |
+| Double tap | Next track. Double click (`haptic_skip`: the confirm click twice, 80 ms apart), so skips feel different from play/pause. |
+| Swipe left / right | Next / previous track. Double click. |
 | Swipe up | Playlist list (see below). |
+| Swipe down | Battery panel (see Battery). Closes on any touch, swipe or knob turn (the turn changes nothing else) or after `batt_timeout` (8 s). Swipe down also closes the list or picker when one is open. |
 | Long press | Source picker: the knob scrolls the Spotify Connect devices, a tap selects one (confirm click), and a long press or `picker_timeout` (8 s) closes the picker. The active device is shown in green. With no device list, the long press gives a limit bump. |
 | Idle | The screen dims after `dim_after_s` (60 s) and turns off after `off_after_s` (300 s). The first touch or detent only wakes the screen. |
 
@@ -130,13 +131,21 @@ long press. Gestures are logged at INFO (`[gesture] Swipe up` etc.).
 
 ### Battery
 
+**Battery panel.** Swipe down from the now-playing view: the charge in big
+digits, a bar (green; amber below 2 × `battery_low_pct`, i.e. 40 %; red
+below 20 %), "On battery" / "Battery low" and the voltage. On USB the
+sensor sees the USB rail, not the cell, so the panel says "On USB power"
+and "Level shows when unplugged". It updates with each reading (every
+30 s) while open. Text and colours come from `battery_view()` in
+`media_knob_logic.h` (host-tested).
+
 `battery_voltage` (common/board.yaml) reads the supply rail through a
 divider and the S31's uncalibrated ADC. The factory divider constants
 (×1.667) read 5.0–5.2 V on battery, which a Li-ion cell can't be, so the
 scale was fitted on a discharge test instead: 5.19 V raw just after
 unplugging a full cell ≈ 4.17 V, giving ×1.34. On battery it now reads the
-cell voltage (≤ ~4.2 V); on USB the rail reads ~4.4 V, so anything above
-4.3 V counts as USB power. Check the scale when the battery runs flat: the
+cell voltage (≤ ~4.2 V); on USB the rail reads 4.36–4.42 V, so anything
+above 4.27 V counts as USB power. Check the scale when the battery runs flat: the
 last reading should be around 3.3–3.4 V, where the board stops.
 
 The voltage maps to a charge estimate with a typical Li-ion curve

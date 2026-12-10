@@ -348,9 +348,9 @@ static void test_battery() {
   CHECK(battery_pct(NAN) == -1);
   CHECK(battery_pct(0.0f) == -1);
   CHECK(battery_pct(4.42f) == -1);  // USB rail (x1.34 scale)
-  CHECK(on_usb(4.42f) && !on_usb(4.2f) && !on_usb(4.25f));
+  CHECK(on_usb(4.42f) && on_usb(4.35f) && !on_usb(4.2f) && !on_usb(4.22f));
   CHECK(battery_pct(4.20f) == 100);
-  CHECK(battery_pct(4.25f) == 100);
+  CHECK(battery_pct(4.22f) == 100);
   CHECK(battery_pct(3.74f) == 20);
   CHECK(battery_pct(3.00f) == 0);
   CHECK(battery_pct(2.50f) == 0);
@@ -375,6 +375,22 @@ static void test_battery() {
   CHECK(a.update(0.0f, 20));
   CHECK(!a.update(4.40f, 20));   // plugged in: off at once
   CHECK(!a.low());
+}
+
+static void test_battery_view() {
+  BatteryView v = battery_view(NAN, 20);
+  CHECK(!v.known && v.pct == -1 && v.status == "Battery unknown");
+  v = battery_view(4.42f, 20);  // USB rail
+  CHECK(v.known && v.usb && v.pct == -1 && !v.low && v.status == "On USB power");
+  v = battery_view(4.03f, 20);
+  CHECK(v.known && !v.usb && v.pct > 80 && v.pct < 90 && !v.low);
+  CHECK(v.status == "On battery" && v.detail == "4.03 V" && !v.mid);
+  v = battery_view(3.79f, 20);  // ~40 %: still green
+  CHECK(!v.low && !v.mid && v.pct == 40);
+  v = battery_view(3.77f, 20);  // 30 %: amber
+  CHECK(!v.low && v.mid);
+  v = battery_view(3.70f, 20);
+  CHECK(v.low && !v.mid && v.pct < 20 && v.status == "Battery low");
 }
 
 static void test_time() {
@@ -692,6 +708,7 @@ int main() {
   test_list();
   test_screen();
   test_battery();
+  test_battery_view();
   test_time();
   test_progress();
   test_modes();

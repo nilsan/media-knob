@@ -13,7 +13,8 @@ on whichever device is playing: computer, phone, TV box or speaker.
   a thin progress bar.
 - The knob sets the volume: a ring around the edge, the % in the middle,
   and a haptic bump at 0 % and the top.
-- Tap = play/pause. Double tap or swipe left = next. Swipe right = previous.
+- Tap = play/pause (one click). Double tap or swipe left = next, swipe
+  right = previous (two clicks, so you can tell them apart by feel).
 - Swipe up = your playlists (including Liked Songs): scroll with the knob,
   tap to play.
 - Long press = choose the Spotify Connect device to play on.
@@ -55,8 +56,10 @@ speaker), a PDM microphone and a microSD slot; this firmware doesn't use
 them. The full pin map, with the evidence
 for each pin, is in [docs/hardware.md](docs/hardware.md).
 
-The USB-C port only reaches the ESP32 in one orientation. If the computer
-does not see the board, flip the cable.
+The USB-C port only carries data to the ESP32 in one orientation: flipped,
+the knob still charges, but the computer doesn't see it (tested). If it
+doesn't show up, flip the plug, and make sure the cable carries data (many
+USB-C cables only carry power).
 
 ## How it works
 
@@ -179,13 +182,15 @@ Two things to know:
 |---|---|
 | Turn | Volume in 2 % steps. Bump at 0 % and at the maximum. |
 | Tap | Play / pause |
-| Double tap, swipe left | Next track |
-| Swipe right | Previous track |
+| Double tap, swipe left | Next track (double click) |
+| Swipe right | Previous track (double click) |
 | Swipe up | Playlists: turn to scroll, tap to play, swipe down or wait 10 s to go back |
+| Swipe down | Battery: level, bar (green, amber below 40 %, red below 20 %), USB or battery power and voltage. Any touch or turn, or 8 s, goes back |
 | Long press | Spotify device picker: turn to choose, tap to switch |
 | Any touch or turn while dark | Only wakes the screen |
 
-A small red battery icon appears at the top when the battery is low.
+A small red battery icon appears at the top when the battery is below 20 %.
+Home Assistant also gets **Battery** (%) and **USB Power** entities.
 
 ## Repository
 
@@ -210,6 +215,12 @@ A small red battery icon appears at the top when the battery is low.
 - **Battery reading is uncalibrated.** The ADC on this chip has no
   calibration yet, so the battery % (and the low-battery icon) is an
   estimate.
+
+## How it was made
+
+The firmware, tests and documentation were written with
+[Claude Code](https://claude.com/claude-code), Anthropic's AI coding
+assistant, working from my ideas, testing and feedback on the real device.
 
 ## License
 
