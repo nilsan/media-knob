@@ -1,5 +1,9 @@
 # Media Knob
 
+<p align="center">
+  <img src="docs/images/media-knob.jpg" alt="The knob in its red metal housing, showing album art, title and artist" width="560">
+</p>
+
 A Spotify knob for Home Assistant. ESPHome firmware for a round ESP32 knob
 with a touch screen. It shows the album art, title and artist of whatever
 your Spotify account is playing, and turns the knob into a volume control
@@ -30,6 +34,10 @@ The board inside calls itself "S31CNC knob core board v1"; the factory
 firmware calls the device "TAIJI KNOB PRO". The vendor's schematics and
 demos are linked from the listing
 ([JC3636F118_knob_EN.zip](https://pan.jczn1688.com/directlink/1/HMI%20display/JC3636F118_knob_EN.zip)).
+
+<p align="center">
+  <img src="docs/images/media-knob-top.jpg" alt="The knob from above: playlist pill, album art, title, artist, progress bar and the volume ring" width="360">
+</p>
 
 What the firmware uses:
 
