@@ -1,0 +1,8 @@
+# Your own settings and secrets
+secrets.yaml
+*.local.yaml
+# ESPHome build output
+.esphome/
+__pycache__/
+# Host test binaries
+tests/build/

@@ -1,0 +1,83 @@
+---
+# Base package for the Guition JC3636F118 knob (ESP32-S31).
+# Core/system only: chip, framework, PSRAM, logger, api, ota, wifi.
+# Hardware lives in common/board.yaml.
+#
+# Included from media-knob.yaml:
+#
+#   packages:
+#     base: !include common/base.yaml
+#     board: !include common/board.yaml
+#
+# Secrets: `!secret` here falls back to secrets.yaml in the repository root
+# (copy secrets.example.yaml). Name/friendly name come from substitutions.
+
+substitutions:
+  device_name: taiji-knob
+  # Main-loop gap (ms) that the loop watchdog below logs as a warning.
+  loop_watch_ms: "100"
+  friendly_name: Taiji Knob
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.10.0
+
+esp32:
+  variant: esp32s31
+  flash_size: 16MB
+  cpu_frequency: 320MHz
+  framework:
+    type: esp-idf
+    # ESP32-S31 needs ESP-IDF 6.1+ (factory firmware: v6.1-dev).
+    version: 6.1.0
+
+# 16 MB octal PSRAM (AP Memory, factory boots it at 250 MHz).
+psram:
+  mode: octal
+  speed: 200MHz
+
+logger:
+  level: DEBUG
+  # Native USB-Serial/JTAG on /dev/ttyACM0
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  encryption:
+    key: !secret taiji_knob_api_encryption_key
+  # Lets the device call Home Assistant actions (homeassistant.action)
+  # and read HA entity states (platform: homeassistant).
+  homeassistant_services: true
+  homeassistant_states: true
+
+ota:
+  - platform: esphome
+    id: ota_esphome
+    password: !secret taiji_knob_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  min_auth_mode: WPA2
+  ap:
+    ssid: "${friendly_name} Fallback"
+    password: !secret taiji_knob_ota_password
+
+captive_portal:
+
+safe_mode:
+
+# Loop watchdog. ESPHome's loopTask (LVGL, touch, knob, API) runs on core 1;
+# any main-loop gap longer than a tap (~100 ms) loses touches. Heavy work
+# belongs in a task on core 0 (see docs/threading.md). This logs every gap
+# over ${loop_watch_ms} ms as a warning, so regressions show up in the log.
+interval:
+  - interval: 1ms
+    then:
+      - lambda: |-
+          static uint32_t last = 0;
+          const uint32_t now = millis();
+          if (last != 0 && now - last > ${loop_watch_ms})
+            ESP_LOGW("loop_watch", "main loop blocked %u ms",
+                     (unsigned) (now - last));
+          last = now;

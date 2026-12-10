@@ -1,0 +1,279 @@
+---
+# Media Knob data source: a Home Assistant media_player, the official
+# Spotify integration (media_player.spotify_<name>), so it follows playback
+# on any Spotify Connect device. Included by media-knob.yaml. Uses
+# ${media_entity}, ${ha_base_url} and ${list_max} from the main file.
+#
+# Writes into media_knob::player() only (plain C++ state) and then runs the
+# main file's media_changed script, which is ui_ready-gated.
+
+# Album art comes from HA's media proxy (entity_picture) over ha_base_url;
+# the main file's art task (media_knob_art.h) fetches it.
+globals:
+  - id: art_base
+    type: std::string
+    initial_value: '"${ha_base_url}"'
+
+text_sensor:
+  - platform: homeassistant
+    id: mp_state
+    entity_id: ${media_entity}
+    internal: true
+    on_value:
+      - lambda: media_knob::player().state = media_knob::parse_state(x);
+      - script.execute: media_changed
+  - platform: homeassistant
+    id: mp_title
+    entity_id: ${media_entity}
+    attribute: media_title
+    internal: true
+    on_value:
+      - lambda: media_knob::player().title = x;
+      - script.execute: media_changed
+  - platform: homeassistant
+    id: mp_artist
+    entity_id: ${media_entity}
+    attribute: media_artist
+    internal: true
+    on_value:
+      - lambda: media_knob::player().artist = x;
+      - script.execute: media_changed
+  - platform: homeassistant
+    id: mp_album
+    entity_id: ${media_entity}
+    attribute: media_album_name
+    internal: true
+    on_value:
+      - lambda: media_knob::player().album = x;
+  # Relative /api/media_player_proxy/...?token=...&cache=... path; changes
+  # with the track.
+  - platform: homeassistant
+    id: mp_picture
+    entity_id: ${media_entity}
+    attribute: entity_picture
+    internal: true
+    on_value:
+      - lambda: media_knob::player().picture = x;
+      - script.execute: media_changed
+  # Spotify: the active Spotify Connect device, and the devices it can see.
+  - platform: homeassistant
+    id: mp_source
+    entity_id: ${media_entity}
+    attribute: source
+    internal: true
+    on_value:
+      - lambda: |-
+          media_knob::player().source =
+              media_knob::is_null_text(x) ? std::string() : x;
+      - script.execute: media_changed
+  - platform: homeassistant
+    id: mp_source_list
+    entity_id: ${media_entity}
+    attribute: source_list
+    internal: true
+    on_value:
+      - lambda: media_knob::player().sources = media_knob::parse_list(x);
+      - script.execute: media_changed
+  # "Liked Songs", a playlist name, ... HA sends nothing when the attribute
+  # disappears, so a stale name can linger until the next playlist.
+  - platform: homeassistant
+    id: mp_playlist
+    entity_id: ${media_entity}
+    attribute: media_playlist
+    internal: true
+    on_value:
+      - lambda: |-
+          media_knob::player().playlist =
+              media_knob::is_null_text(x) ? std::string() : x;
+      - script.execute: media_changed
+  # Booleans arrive as "on"/"off".
+  - platform: homeassistant
+    id: mp_shuffle
+    entity_id: ${media_entity}
+    attribute: shuffle
+    internal: true
+    on_value:
+      - lambda: |-
+          auto &p = media_knob::player();
+          p.shuffle = media_knob::parse_on(x);
+          p.modes_known = true;
+      - script.execute: media_changed
+  - platform: homeassistant
+    id: mp_repeat
+    entity_id: ${media_entity}
+    attribute: repeat
+    internal: true
+    on_value:
+      - lambda: |-
+          auto &p = media_knob::player();
+          p.repeat = media_knob::parse_repeat(x);
+          p.modes_known = true;
+      - script.execute: media_changed
+  # When media_position was true ("2026-12-10 16:50:46.234797+00:00").
+  # The 1 s interval in the main file interpolates from it.
+  - platform: homeassistant
+    id: mp_position_at
+    entity_id: ${media_entity}
+    attribute: media_position_updated_at
+    internal: true
+    on_value:
+      - lambda: |-
+          int64_t t;
+          media_knob::player().position_at_ms =
+              media_knob::parse_ha_time(x, &t) ? t : 0;
+
+sensor:
+  - platform: homeassistant
+    id: mp_volume
+    entity_id: ${media_entity}
+    attribute: volume_level
+    internal: true
+    on_value:
+      # Applied by the main file's 50 ms loop unless a local change is in
+      # flight (see VolumeSender::busy).
+      - lambda: media_knob::player().remote_volume = media_knob::level_to_pct(x);
+  - platform: homeassistant
+    id: mp_features
+    entity_id: ${media_entity}
+    attribute: supported_features
+    internal: true
+    on_value:
+      - lambda: |-
+          using namespace media_knob;
+          bool ok = can_set_volume(x);
+          if (ok != player().volume_ok)
+            ESP_LOGI("media_knob", "Volume control %s on this device",
+                     ok ? "available" : "not allowed (e.g. a phone)");
+          player().volume_ok = ok;
+  - platform: homeassistant
+    id: mp_position
+    entity_id: ${media_entity}
+    attribute: media_position
+    internal: true
+    on_value:
+      - lambda: media_knob::player().position_s = x;
+  - platform: homeassistant
+    id: mp_duration
+    entity_id: ${media_entity}
+    attribute: media_duration
+    internal: true
+    on_value:
+      - lambda: media_knob::player().duration_s = x;
+
+# Actions the main file calls.
+script:
+  - id: src_play_pause
+    then:
+      - homeassistant.action:
+          action: media_player.media_play_pause
+          data:
+            entity_id: ${media_entity}
+  - id: src_next
+    then:
+      - homeassistant.action:
+          action: media_player.media_next_track
+          data:
+            entity_id: ${media_entity}
+  - id: src_previous
+    then:
+      - homeassistant.action:
+          action: media_player.media_previous_track
+          data:
+            entity_id: ${media_entity}
+  # Ask HA to poll Spotify now (the integration's own poll is ~30 s).
+  - id: src_refresh
+    then:
+      - homeassistant.action:
+          action: homeassistant.update_entity
+          data:
+            entity_id: ${media_entity}
+  - id: src_volume
+    parameters:
+      pct: int
+    then:
+      - homeassistant.action:
+          action: media_player.volume_set
+          data:
+            entity_id: ${media_entity}
+            volume_level: !lambda return media_knob::pct_to_level(pct);
+  # One volume key press on ${step_entity} (+1 up, -1 down).
+  - id: src_volume_step
+    parameters:
+      dir: int
+    then:
+      - if:
+          condition:
+            lambda: return dir > 0;
+          then:
+            - homeassistant.action:
+                action: media_player.volume_up
+                data:
+                  entity_id: ${step_entity}
+          else:
+            - homeassistant.action:
+                action: media_player.volume_down
+                data:
+                  entity_id: ${step_entity}
+  - id: src_select
+    parameters:
+      name: string
+    then:
+      - homeassistant.action:
+          action: media_player.select_source
+          data:
+            entity_id: ${media_entity}
+            source: !lambda return name;
+  # Swipe-up list: browse the playlists. HA runs browse_media and the
+  # response_template trims the answer to a few short lines (see
+  # parse_browse in media_knob_logic.h) before it reaches the knob, so the
+  # loop only parses ~1-2 kB. Non-blocking: the answer arrives later.
+  - id: src_browse
+    mode: queued
+    max_runs: 2
+    parameters:
+      seq: int
+    then:
+      - homeassistant.action:
+          action: media_player.browse_media
+          data:
+            entity_id: ${media_entity}
+            media_content_type: spotify://current_user_playlists
+            media_content_id: current_user_playlists
+          capture_response: true
+          response_template: |-
+            {%- set r = response['${media_entity}'] -%}
+            M|{{ (r.title or '') | replace('\n', ' ') }}
+            {#- Liked Songs is not a playlist in Spotify's API; HA plays the
+                whole collection for type current_user_saved_tracks. #}
+            p-|spotify://current_user_saved_tracks|current_user_saved_tracks|Liked Songs
+            {%- for c in (r.children or [])[:${list_max} - 1] %}
+            {{ 'p' if c.can_play else '-' }}{{ 'e' if c.can_expand else '-' }}|{{ c.media_content_type }}|{{ c.media_content_id }}|{{ (c.title or '') | replace('\n', ' ') }}
+            {%- endfor %}
+          on_success:
+            - lambda: |-
+                using namespace media_knob;
+                const char *body = response["response"].as<const char *>();
+                std::string s = body != nullptr ? body : "";
+                bool ok = browser().apply((uint32_t) seq, s, ${list_max},
+                                          millis());
+                ESP_LOGI("media_knob", "Playlists #%d: %s, %d rows (%u bytes)",
+                         seq, ok ? "ok" : "dropped/bad", browser().count(),
+                         (unsigned) s.size());
+            - script.execute: list_refresh
+          on_error:
+            - lambda: |-
+                ESP_LOGW("media_knob", "Playlists #%d failed: %s", seq,
+                         error.c_str());
+                media_knob::browser().fail((uint32_t) seq);
+            - script.execute: list_refresh
+  - id: src_play_media
+    parameters:
+      ctype: string
+      cid: string
+    then:
+      - homeassistant.action:
+          action: media_player.play_media
+          data:
+            entity_id: ${media_entity}
+            media_content_type: !lambda return ctype;
+            media_content_id: !lambda return cid;

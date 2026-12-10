@@ -1,0 +1,64 @@
+---
+# DRV2605(L) haptics for the TAIJI KNOB PRO. Include as a package after
+# base/board (needs the i2c bus `i2c_bus` from common/board.yaml):
+#
+#   packages:
+#     haptics: !include common/haptics.yaml
+#
+# Then call `script.execute: haptic_tick` (etc.) or use drv2605.* actions with
+# id `haptic`. Override any substitution below from the top-level config.
+# Defaults match the factory firmware: LRA, ROM library 6, address 0x5A.
+# See docs/haptics.md.
+substitutions:
+  haptic_i2c_id: i2c_bus
+  haptic_address: "0x5A"
+  haptic_actuator: lra
+  # Effect ids from the TI ROM library (1..123), see docs/haptics.md
+  haptic_tick_effect: "7"       # Soft Bump 100%: factory knob detent
+  haptic_confirm_effect: "17"   # Strong Click 1 100%: factory select/press
+  haptic_limit_effect: "14"     # Strong Buzz 100%: end stop
+  haptic_alert_effect: "47"     # Buzz 1 100%, played three times
+
+external_components:
+  # Path is relative to the main config, i.e. the repository root
+  - source:
+      type: local
+      path: components
+    components: [drv2605]
+
+drv2605:
+  id: haptic
+  i2c_id: ${haptic_i2c_id}
+  address: ${haptic_address}
+  actuator: ${haptic_actuator}
+
+script:
+  - id: haptic_tick
+    mode: restart
+    then:
+      - drv2605.play:
+          id: haptic
+          effect: ${haptic_tick_effect}
+  - id: haptic_confirm
+    mode: restart
+    then:
+      - drv2605.play:
+          id: haptic
+          effect: ${haptic_confirm_effect}
+  - id: haptic_limit
+    mode: restart
+    then:
+      - drv2605.play:
+          id: haptic
+          effect: ${haptic_limit_effect}
+  - id: haptic_alert
+    mode: restart
+    then:
+      - drv2605.play_sequence:
+          id: haptic
+          effects:
+            - ${haptic_alert_effect}
+            - wait: 120ms
+            - ${haptic_alert_effect}
+            - wait: 120ms
+            - ${haptic_alert_effect}

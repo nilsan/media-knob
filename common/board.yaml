@@ -1,0 +1,187 @@
+---
+# Hardware package for the TAIJI KNOB PRO (Guition JC3636F118, ESP32-S31).
+# Pin evidence and confidence levels: docs/hardware.md
+#
+# Stable ids (build on these; do not rename):
+#   i2c_bus        I2C0, GPIO11 SDA / GPIO10 SCL: CST816 touch 0x15, DRV2605 0x5A
+#   lcd_qspi       QSPI bus for the LCD (GPIO12 clk, GPIO14-17 data)
+#   lcd            mipi_spi ST77916 360x360 round display, no auto clear,
+#                  update_interval never (LVGL drives it)
+#   touch          CST816 touchscreen
+#   knob           knob_pcnt sensor (counts, unbounded); there is no
+#                  knob push button on this board (schematic: A/B only)
+#   boot_button    binary_sensor on the BOOT key (GPIO61, active low)
+#   backlight      monochromatic light on GPIO5 (LEDC 20 kHz)
+#   backlight_pwm  the LEDC output behind `backlight`
+#   i2s_bus        I2S bus for the PCM5100A DAC (BCK 53, WS 51)
+#   dac_speaker    i2s_audio speaker on i2s_bus (DOUT 52), PCM5100A line out
+#   dac_unmute     switch, PCM5100A XSMT (GPIO50): ON = unmuted
+#   i2s_mic_bus    second I2S port for the PDM microphone (clk GPIO39)
+#   mic            PDM microphone (data GPIO37)
+#   battery_voltage  sensor, supply rail voltage in V (empirical scale x1.34, see below)
+#   buzzer_pwm     LEDC output on GPIO44 (buzzer footprint, may be unpopulated)
+#
+# Not here: DRV2605 haptics -> common/haptics.yaml (uses i2c_bus).
+# Not exposed: SD card (SDMMC CLK24 CMD25 D0-D3 20-23), IMU footprint
+# (QMI8658, I2C GPIO42/43, not populated), LCD TE (GPIO19).
+
+external_components:
+  # Local copy of ESPHome's i2s_audio with ESP32-S31 added to its variant
+  # tables (stock 2026.10.2 rejects the S31). Path is relative to the main
+  # config, i.e. the repository root.
+  - source:
+      type: local
+      path: components
+    components: [i2s_audio, knob_pcnt]
+
+i2c:
+  - id: i2c_bus
+    sda: GPIO11
+    scl: GPIO10
+    # 2.2k external pull-ups on the board
+    frequency: 400kHz
+    scan: false
+
+spi:
+  - id: lcd_qspi
+    type: quad
+    clk_pin: GPIO12
+    data_pins: [GPIO14, GPIO15, GPIO16, GPIO17]
+
+display:
+  - platform: mipi_spi
+    id: lcd
+    spi_id: lcd_qspi
+    # Factory ST77916 init table is byte-identical to this model's built-in
+    # sequence (verified against the factory app image).
+    model: ESP-VOCAT
+    bus_mode: quad
+    cs_pin: GPIO13
+    reset_pin:
+      number: GPIO18
+      inverted: false
+    data_rate: 40MHz
+    invert_colors: true
+    color_order: rgb
+    # Factory and vendor demos mirror X and Y (= 180 degrees)
+    transform:
+      mirror_x: true
+      mirror_y: true
+      swap_xy: false
+    auto_clear_enabled: false
+    update_interval: never
+
+touchscreen:
+  - platform: cst816
+    id: touch
+    display: lcd
+    i2c_id: i2c_bus
+    interrupt_pin: GPIO8
+    reset_pin: GPIO9
+    transform:
+      mirror_x: true
+      mirror_y: true
+
+sensor:
+  # Not a quadrature encoder: one low pulse per detent on GPIO7 when turned
+  # one way, on GPIO6 the other way (verified on the hardware).
+  # rotary_encoder cannot decode that; two PCNT units count each line.
+  # Internal (no HA entity): the count is relative to boot and means
+  # nothing outside the project using it (it confused HA users, who
+  # compared it with the volume ring).
+  - platform: knob_pcnt
+    id: knob
+    internal: true
+    pin_up: GPIO7
+    pin_down: GPIO6
+
+  - platform: adc
+    id: battery_voltage
+    name: "Battery Voltage"
+    pin: GPIO55
+    # S31 ADC only supports 0 dB
+    attenuation: 0db
+    samples: 8
+    update_interval: 30s
+    accuracy_decimals: 2
+    filters:
+      # The factory app's 10k/15k divider constants give x1.667, but on
+      # battery that read 5.0-5.2 V, impossible for a Li-ion cell: the
+      # uncalibrated S31 ADC (no IDF cali scheme yet) reads ~25 % high.
+      # Fitted 2026-12-10 on the discharge test: 5.19 V raw just after
+      # unplugging a fully charged cell = ~4.17 V -> x1.34. Check against
+      # the shutdown voltage (~3.3-3.4 V) when the battery runs out.
+      # On USB this rail reads ~4.4 V (VBUS through a diode).
+      - multiply: 1.34
+    entity_category: diagnostic
+
+binary_sensor:
+  - platform: gpio
+    id: boot_button
+    name: "Boot Button"
+    pin:
+      number: GPIO61
+      inverted: true
+      mode: INPUT
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on_off: 20ms
+
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO5
+    frequency: 20000Hz
+
+  - platform: ledc
+    id: buzzer_pwm
+    pin: GPIO44
+    frequency: 2700Hz
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: "Backlight"
+    output: backlight_pwm
+    # Always on at boot: restoring could bring back the 8 % idle level while
+    # a project's own "dimmed" flag starts false, leaving the screen dark.
+    restore_mode: ALWAYS_ON
+    default_transition_length: 250ms
+    entity_category: config
+
+switch:
+  - platform: gpio
+    id: dac_unmute
+    name: "DAC Unmute"
+    pin: GPIO50
+    restore_mode: ALWAYS_ON
+    entity_category: config
+
+i2s_audio:
+  - id: i2s_bus
+    i2s_lrclk_pin: GPIO51
+    i2s_bclk_pin: GPIO53
+  - id: i2s_mic_bus
+    # PDM clock goes on the WS/LRCLK line
+    i2s_lrclk_pin: GPIO39
+
+speaker:
+  - platform: i2s_audio
+    id: dac_speaker
+    i2s_audio_id: i2s_bus
+    dac_type: external
+    i2s_dout_pin: GPIO52
+    channel: stereo
+    sample_rate: 48000
+    bits_per_sample: 16bit
+
+microphone:
+  - platform: i2s_audio
+    id: mic
+    i2s_audio_id: i2s_mic_bus
+    adc_type: external
+    pdm: true
+    i2s_din_pin:
+      number: GPIO37
+      ignore_strapping_warning: true
+    channel: left

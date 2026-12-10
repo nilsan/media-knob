@@ -1,0 +1,22 @@
+---
+# Your own knob. Copy to media-knob.local.yaml (git-ignored), fill in, then
+#   esphome run media-knob.local.yaml
+# Any substitution from media-knob.yaml can be overridden here.
+
+substitutions:
+  # Node name in HA and for OTA (keep your old one when upgrading a knob)
+  device_name: media-knob
+  friendly_name: Media Knob
+  # The Spotify media_player in Home Assistant
+  media_entity: media_player.spotify_yourname
+  # A Home Assistant URL the knob can reach; album art comes from here
+  ha_base_url: http://192.168.1.10:8123
+
+  # Optional: NVIDIA Shield / Android TV playing to a receiver over CEC.
+  # Its name in Spotify's device list, and its Android TV Remote entity.
+  # step_source "" turns this off.
+  step_source: ""
+  step_entity: media_player.shield
+
+packages:
+  media_knob: !include media-knob.yaml

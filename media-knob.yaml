@@ -1,0 +1,1199 @@
+---
+# Media Knob: now-playing / volume knob for Spotify on the TAIJI KNOB PRO.
+#
+#   knob         volume ±${volume_step} % per detent (end bump at 0 / max)
+#   tap          play / pause (confirm click)
+#   double tap   next track
+#   swipe left   next track; swipe right: previous track
+#   swipe up     playlists: knob scrolls, tap plays, swipe down or
+#                ${list_timeout} idle closes
+#   long press   source picker: knob scrolls the Spotify Connect devices,
+#                tap selects, long press or ${picker_timeout} closes
+#   idle         dims after ${dim_after_s} s, off after ${off_after_s} s;
+#                the first touch or detent only wakes the screen
+#
+# Data: an HA media_player (the official Spotify integration), so it follows
+# Spotify on any device. Volume calls are sparse: at most one per
+# ${send_interval_ms} ms while turning, plus one settle resend of the final
+# value. While the screen is on and something is loaded the device asks HA
+# to poll Spotify every ${refresh_interval} (and ~1 s after its own
+# play/pause/next/previous/play), never per knob step.
+#
+# Docs: docs/media_knob.md. Logic: media_knob_logic.h (host-tested by
+# tests/test_media_knob.cpp), LVGL glue: media_knob_ui.h.
+
+substitutions:
+  device_name: media-knob
+  friendly_name: Media Knob
+
+  # The Spotify media_player. The integration names it after the
+  # Spotify account: media_player.spotify_<name>. See docs/media_knob.md.
+  media_entity: media_player.spotify_yourname
+  # Album art is fetched from <ha_base_url><entity_picture>. Must be
+  # reachable from the knob (HTTPS with a public certificate is fine).
+  ha_base_url: http://192.168.1.10:8123
+  # homeassistant.update_entity period while awake and playing/paused
+  refresh_interval: 5s
+
+  # Knob (direction not verified on hardware: "-1" flips it)
+  knob_direction: "1"
+  volume_step: "2"          # % per detent
+  volume_max: "100"
+  # HA traffic: first change at once, then at most one call per interval;
+  # the final value is resent once after settle; HA readback is ignored
+  # for echo_hold after the last local change.
+  send_interval_ms: "350"
+  settle_resend_ms: "1000"
+  echo_hold_ms: "1500"
+
+  # Touch
+  double_tap_window: 320ms  # a single tap acts after this delay
+  long_press_time: 600ms
+  picker_timeout: 8s
+
+  # Screen
+  dim_after_s: "60"
+  off_after_s: "300"
+  dim_brightness: 10%
+
+  # Volume ring: full brightness (accent) while turning and for hold_ms
+  # after, then a fade to idle_opa (0..255). The % bubble shows bubble_ms.
+  ring_hold_ms: "1200"
+  ring_fade_ms: "800"
+  ring_idle_opa: "110"
+  # Most opaque the ring gets while turning (0..255), and the % bubble's
+  # background and digits: the album art shows through.
+  ring_active_opa: "128"
+  # Spotify device whose volume goes as key presses through another HA
+  # media_player (one volume_up/down per detent, like its remote) instead of
+  # Spotify's slow absolute volume. "" disables. Steps go out at most one
+  # per step_gap_ms; the latest input wins (see StepSender).
+  step_source: ""
+  step_entity: media_player.shield
+  step_gap_ms: "100"
+  step_max_pending: "6"
+  # Queued steps not sent this long after the last detent are dropped.
+  step_expire_ms: "400"
+  bubble_bg_opa: 45%
+  bubble_text_opa: 65%
+  bubble_ms: "1500"
+
+  # Text cut-off (characters, ellipsis added); the labels also clip by width.
+  title_chars: "28"
+  artist_chars: "34"
+
+  # Battery icon below this charge (uncalibrated voltage, see docs)
+  battery_low_pct: "20"
+
+  # Swipe-up playlist list: rows, idle close, reuse a fetched list this long
+  list_max: "20"
+  list_timeout: 10s
+  list_cache_s: "300"
+
+packages:
+  base: !include common/base.yaml
+  board: !include common/board.yaml
+  haptics: !include common/haptics.yaml
+  source: !include source_ha.yaml
+
+esphome:
+  includes:
+    - media_knob_logic.h
+    - media_knob_ui.h
+    - media_knob_art.h
+  # Park the art task before any restart (OTA end, HA restart button).
+  on_shutdown:
+    - lambda: media_knob::art_stop_and_wait(300);
+  on_boot:
+    # After LVGL has built its widgets. Nothing touches LVGL before
+    # ui_ready is set here.
+    priority: -100
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          Ui &u = ui();
+          // The art image is created here (no static src): the art task
+          // points it at its own PSRAM buffers (media_knob_art.h).
+          u.art = lv_image_create(id(art_holder));
+          lv_obj_add_flag(u.art, LV_OBJ_FLAG_HIDDEN);
+          lv_obj_remove_flag(u.art, LV_OBJ_FLAG_CLICKABLE);
+          lv_obj_center(u.art);
+          art_init();
+          // Big redraws in bands of one draw buffer, the loop runs between
+          // them (media_knob_ui.h).
+          bands_install(lv_display_get_default());
+          u.placeholder = id(art_placeholder);
+          u.shade = id(art_shade);
+          u.title = id(lbl_title);
+          u.artist = id(lbl_artist);
+          u.source = id(lbl_source);
+          u.status = id(lbl_status);
+          u.splash = id(boot_splash);
+          u.splash_status = id(boot_status);
+          u.vol_arc = id(vol_arc);
+          u.vol_bubble = id(vol_bubble);
+          u.vol_label = id(vol_label);
+          u.icon = id(lbl_icon);
+          u.picker = id(picker);
+          u.pick_prev = id(pick_prev);
+          u.pick_cur = id(pick_cur);
+          u.pick_next = id(pick_next);
+          u.playlist = id(lbl_playlist);
+          u.battery = id(lbl_battery);
+          u.progress = id(bar_progress);
+          u.shuffle = id(lbl_shuffle);
+          u.repeat = id(lbl_repeat);
+          u.list = id(list_box);
+          u.list_title = id(list_title);
+          u.list_count = id(list_count);
+          u.list_rows[0] = id(list_row0);
+          u.list_rows[1] = id(list_row1);
+          u.list_rows[2] = id(list_row2);
+          u.list_rows[3] = id(list_row3);
+          u.list_rows[4] = id(list_row4);
+          u.title_chars = ${title_chars};
+          u.artist_chars = ${artist_chars};
+          sender().configure(${send_interval_ms}, ${settle_resend_ms},
+                             ${echo_hold_ms});
+          id(last_input) = millis();
+          id(ui_ready) = true;
+      - script.execute: media_changed
+
+globals:
+  # Set at the end of on_boot (priority -100). Every path that touches LVGL
+  # checks it: HA values and knob/touch events can arrive earlier.
+  - id: ui_ready
+    type: bool
+    initial_value: "false"
+  - id: last_input
+    type: uint32_t
+    initial_value: "0"
+  - id: screen            # 0 on, 1 dimmed, 2 off (media_knob::Screen)
+    type: int
+    initial_value: "0"
+  - id: swallow_until     # ignore the tap that only woke the screen
+    type: uint32_t
+    initial_value: "0"
+  - id: last_turn_ms      # last volume detent (0 = never)
+    type: uint32_t
+    initial_value: "0"
+  - id: last_limit_ms
+    type: uint32_t
+    initial_value: "0"
+  # A swipe was recognised during the current press: its release must not
+  # also count as a tap / long press.
+  - id: gesture_seen
+    type: bool
+    initial_value: "false"
+  - id: last_refresh_ms   # last homeassistant.update_entity (0 = never)
+    type: uint32_t
+    initial_value: "0"
+
+# Wall clock for the track-progress interpolation (HA's
+# media_position_updated_at is an absolute time).
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# ------------------------------------------------------------------ inputs
+sensor:
+  - id: !extend knob
+    on_clockwise:
+      - script.execute:
+          id: knob_step
+          dir: ${knob_direction}
+    on_anticlockwise:
+      - script.execute:
+          id: knob_step
+          dir: !lambda "return -(${knob_direction});"
+  # Battery icon (common/board.yaml reads it every 30 s).
+  - id: !extend battery_voltage
+    on_value:
+      - lambda: |-
+          using namespace media_knob;
+          static BatteryAlarm alarm;
+          bool was = alarm.low();
+          bool low = alarm.update(x, ${battery_low_pct});
+          if (low != was)
+            ESP_LOGI("media_knob", "Battery %s: %.2f V (~%d %%)",
+                     low ? "low" : "ok", x, battery_pct(x));
+          if (id(ui_ready)) render_battery(low);
+          // HA entities: % (unknown on USB) and USB power
+          const bool usb = on_usb(x);
+          const int pct = battery_pct(x);
+          if (usb != id(usb_power).state || !id(usb_power).has_state())
+            id(usb_power).publish_state(usb);
+          id(battery_level).publish_state(pct < 0 ? NAN : (float) pct);
+  # Battery charge estimate from battery_voltage (Li-ion curve, see docs).
+  - platform: template
+    id: battery_level
+    name: "Battery"
+    device_class: battery
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: never
+    entity_category: diagnostic
+
+binary_sensor:
+  - platform: template
+    id: usb_power
+    name: "USB Power"
+    device_class: plug
+    entity_category: diagnostic
+
+touchscreen:
+  - id: !extend touch
+    on_touch:
+      - lambda: |-
+          if (!id(ui_ready)) return;
+          if (id(screen) != 0) id(swallow_until) = millis() + 800;
+          id(wake).execute();
+
+# Album art: fetched, decoded and scaled by a task on core 0
+# (media_knob_art.h), never in the main loop. This local component only pulls
+# in its dependencies (esp_http_client, JPEGDEC).
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [media_knob_art]
+
+media_knob_art:
+
+# Park the art task while the new firmware is written; resume if the OTA
+# fails.
+ota:
+  - id: !extend ota_esphome
+    on_begin:
+      - lambda: media_knob::art_stop_and_wait(300);
+    on_error:
+      - lambda: media_knob::art_set_running(true);
+
+# ------------------------------------------------------------------ logic
+script:
+  - id: wake
+    then:
+      - lambda: id(last_input) = millis();
+      - if:
+          condition:
+            lambda: return id(screen) != 0;
+          then:
+            - lambda: id(screen) = 0;
+            - light.turn_on:
+                id: backlight
+                brightness: 100%
+                transition_length: 150ms
+            # Catch up on anything that changed while dimmed (no polling
+            # then).
+            - script.execute: refresh_soon
+
+  - id: bl_dim
+    mode: restart
+    then:
+      - light.turn_on:
+          id: backlight
+          brightness: ${dim_brightness}
+          transition_length: 1500ms
+
+  - id: bl_off
+    mode: restart
+    then:
+      - light.turn_off:
+          id: backlight
+          transition_length: 1s
+
+  - id: knob_step
+    mode: queued
+    max_runs: 8
+    parameters:
+      dir: int
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          if (!id(ui_ready)) return;
+          if (id(screen) != 0) {  // wake without acting
+            id(wake).execute();
+            return;
+          }
+          id(wake).execute();
+          const uint32_t now = millis();
+          Ui &u = ui();
+          Player &p = player();
+          Browser &b = browser();
+          if (b.open) {
+            if (b.step(dir) && now - id(last_limit_ms) > 300) {
+              id(haptic_limit).execute();
+              id(last_limit_ms) = now;
+            }
+            render_list(b);
+            id(list_timer).execute();
+            return;
+          }
+          if (u.picker_open) {
+            bool lim;
+            u.picker_index = step_index(u.picker_index, dir,
+                                        (int) p.sources.size(), &lim);
+            if (lim && now - id(last_limit_ms) > 300) {
+              id(haptic_limit).execute();
+              id(last_limit_ms) = now;
+            }
+            render_picker(p);
+            id(picker_timer).execute();
+            return;
+          }
+          if (is_step_source(p.source, "${step_source}")) {
+            // Key-press volume (Shield -> CEC receiver): one step per
+            // detent through ${step_entity}; no absolute level to show.
+            stepper().add(dir, ${step_max_pending}, now);
+            id(icon_flash).execute(dir > 0 ? LV_SYMBOL_VOLUME_MAX
+                                           : LV_SYMBOL_VOLUME_MID);
+            return;
+          }
+          stepper().clear();
+          if (!p.volume_ok) {
+            // Spotify refuses remote volume on this device (phones): say so
+            // instead of turning a ring that changes nothing.
+            if (now - id(last_limit_ms) > 300) {
+              id(haptic_limit).execute();
+              id(last_limit_ms) = now;
+              id(icon_flash).execute(LV_SYMBOL_MUTE);
+            }
+            return;
+          }
+          VolStep r = step_volume(p.volume, dir, ${volume_step}, ${volume_max});
+          // Bump when reaching an end; pushing on against it bumps at most
+          // every 300 ms. Unknown volume (no player) also bumps.
+          bool reached = r.limit && r.pct != p.volume;
+          bool unknown = p.volume < 0;
+          if ((reached || ((r.limit || unknown) &&
+                           now - id(last_limit_ms) > 300))) {
+            id(haptic_limit).execute();
+            id(last_limit_ms) = now;
+          }
+          if (unknown) return;
+          id(last_turn_ms) = now;
+          if (r.pct == p.volume) return;
+          p.volume = r.pct;
+          sender().set(r.pct, now);
+
+  # Something from the source changed: art URL, texts, state.
+  - id: media_changed
+    mode: queued
+    max_runs: 4
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          if (!id(ui_ready)) return;
+          Player &p = player();
+          std::string url =
+              has_media(p.state) ? art_url(id(art_base), p.picture) : "";
+          if (url != p.art_loaded) {
+            // The old art stays until the new one is decoded; no art:
+            // placeholder at once.
+            p.art_loaded = url;
+            art_request(url);
+            if (url.empty()) hide_art();
+          }
+          render_track(p);
+          if (ui().picker_open) render_picker(p);
+          if (!id(icon_flash).is_running())
+            flash_icon(p.state == PlayState::PAUSED ? LV_SYMBOL_PAUSE : "");
+
+  # Single tap waits ${double_tap_window} for a second tap.
+  - id: tap_wait
+    mode: single
+    then:
+      - delay: ${double_tap_window}
+      - script.execute: do_play_pause
+
+  - id: do_play_pause
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          Player &p = player();
+          // Optimistic: HA readback corrects it.
+          bool pause = p.state == PlayState::PLAYING ||
+                       p.state == PlayState::BUFFERING;
+          p.state = pause ? PlayState::PAUSED : PlayState::PLAYING;
+          render_track(p);
+          id(icon_flash).execute(pause ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+      - script.execute: haptic_confirm
+      - script.execute: src_play_pause
+      - script.execute: refresh_soon
+
+  - id: do_next
+    then:
+      - lambda: id(icon_flash).execute(LV_SYMBOL_NEXT);
+      - script.execute: haptic_confirm
+      - script.execute: src_next
+      - script.execute: refresh_soon
+
+  - id: do_prev
+    then:
+      - lambda: id(icon_flash).execute(LV_SYMBOL_PREV);
+      - script.execute: haptic_confirm
+      - script.execute: src_previous
+      - script.execute: refresh_soon
+
+  # Ask HA to poll Spotify ~1 s after a local action (Spotify needs a moment
+  # to switch); restarts, so a burst of actions gives one refresh.
+  - id: refresh_soon
+    mode: restart
+    then:
+      - delay: 1s
+      - lambda: id(last_refresh_ms) = millis();
+      - script.execute: src_refresh
+
+  # Big symbol in the middle for a moment; a paused player keeps the pause
+  # symbol.
+  - id: icon_flash
+    mode: restart
+    parameters:
+      sym: string
+    then:
+      - lambda: media_knob::flash_icon(sym.c_str());
+      - delay: 900ms
+      - lambda: |-
+          using namespace media_knob;
+          flash_icon(player().state == PlayState::PAUSED ? LV_SYMBOL_PAUSE
+                                                         : "");
+
+  - id: picker_show
+    then:
+      - if:
+          condition:
+            lambda: return media_knob::open_picker(media_knob::player());
+          then:
+            - script.execute: haptic_confirm
+            - script.execute: picker_timer
+          else:
+            # No source list (the integration has none yet)
+            - script.execute: haptic_limit
+
+  - id: picker_timer
+    mode: restart
+    then:
+      - delay: ${picker_timeout}
+      - lambda: media_knob::close_picker();
+
+  - id: picker_select
+    then:
+      - script.stop: picker_timer
+      - lambda: |-
+          using namespace media_knob;
+          Player &p = player();
+          int i = ui().picker_index;
+          close_picker();
+          if (i < 0 || i >= (int) p.sources.size()) return;
+          std::string name = p.sources[i];
+          if (name == p.source) return;
+          p.source = name;
+          render_track(p);
+          id(src_select).execute(name);
+      - script.execute: haptic_confirm
+
+  # ---- swipe-up playlist list (media_player.browse_media)
+  - id: list_open
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          Browser &b = browser();
+          bool fetch = b.open_list(millis(), ${list_cache_s} * 1000UL);
+          if (fetch) {
+            int seq = (int) b.request();
+            id(src_browse).execute(seq);
+          }
+          render_list(b);
+          show_list(true);
+          ESP_LOGI("media_knob", "List opened (%s)", fetch ? "fetching" : "cached");
+      - script.execute: haptic_confirm
+      - script.execute: list_timer
+
+  - id: list_close
+    then:
+      - script.stop: list_timer
+      - lambda: |-
+          using namespace media_knob;
+          if (!browser().open) return;
+          browser().close();
+          show_list(false);
+          ESP_LOGI("media_knob", "List closed");
+
+  - id: list_timer
+    mode: restart
+    then:
+      - delay: ${list_timeout}
+      - script.execute: list_close
+
+  # Tap on the current row: play that playlist.
+  - id: list_choose
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          BrowseItem it;
+          if (!browser().choose(&it)) {
+            id(haptic_limit).execute();
+            id(list_timer).execute();
+            return;
+          }
+          ESP_LOGI("media_knob", "Play %s (%s)", it.title.c_str(), it.id.c_str());
+          id(src_play_media).execute(it.type, it.id);
+          id(haptic_confirm).execute();
+          id(list_close).execute();
+          id(icon_flash).execute(LV_SYMBOL_PLAY);
+          id(refresh_soon).execute();
+
+  # The browse answer (or error) arrived; source_ha.yaml updated browser().
+  - id: list_refresh
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          if (!id(ui_ready) || !browser().open) return;
+          render_list(browser());
+          if (browser().failed) id(haptic_limit).execute();
+          id(list_timer).execute();
+
+interval:
+  # Volume: send (sparse + settle), take HA readback when idle, animate the
+  # ring and the % bubble.
+  - interval: 50ms
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          if (!id(ui_ready)) return;
+          art_poll();  // swap in finished album art (pointer only)
+          const uint32_t now = millis();
+          const int step = stepper().poll(now, ${step_gap_ms}, ${step_expire_ms});
+          if (step != 0) id(src_volume_step).execute(step);
+          int send = sender().poll(now);
+          if (send >= 0) {
+            ESP_LOGD("media_knob", "Volume -> HA: %d %%", send);
+            id(src_volume).execute(send);
+          }
+          Player &p = player();
+          static bool was_busy = false;
+          const bool busy = sender().busy(now);
+          if (was_busy && !busy)
+            ESP_LOGI("media_knob", "Volume settled: ring %d %%, HA %d %%",
+                     p.volume, p.remote_volume);
+          was_busy = busy;
+          if (p.remote_volume >= 0 && p.volume != p.remote_volume && !busy) {
+            ESP_LOGI("media_knob", "Volume ring %d -> %d %% (HA volume_level)",
+                     p.volume, p.remote_volume);
+            p.volume = p.remote_volume;
+          }
+          const bool turned = id(last_turn_ms) != 0;
+          const uint32_t since = now - id(last_turn_ms);
+          uint8_t opa = turned ? ring_opa(since, ${ring_hold_ms},
+                                          ${ring_fade_ms}, ${ring_idle_opa})
+                               : ${ring_idle_opa};
+          const bool hot = opa == 255;
+          // Never fully opaque: the art shows through (ring_active_opa).
+          if (opa > ${ring_active_opa}) opa = ${ring_active_opa};
+          // No volume to show on this device (phone), or key-press steps
+          // with no level reported back (Shield / receiver).
+          if (!p.volume_ok || is_step_source(p.source, "${step_source}"))
+            opa = 0;
+          render_volume(p.volume, opa, hot, turned && since < ${bubble_ms});
+
+  # Make HA poll Spotify while awake and playing/paused (it polls only
+  # every ~30 s by itself). Skipped right after an action's own refresh.
+  - interval: ${refresh_interval}
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          if (!id(ui_ready)) return;
+          const uint32_t now = millis();
+          if (!refresh_due(now, id(last_refresh_ms), 2000, id(screen) == 0,
+                           player().state))
+            return;
+          id(last_refresh_ms) = now;
+          id(src_refresh).execute();
+
+  # Screen: dim, then off. Brightening happens in `wake`.
+  - interval: 1s
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          if (!id(ui_ready)) return;
+          splash_check(millis());
+          int lvl = (int) screen_level(millis() - id(last_input),
+                                       ${dim_after_s} * 1000UL,
+                                       ${off_after_s} * 1000UL);
+          if (id(screen) != 2) {
+            // Track progress, interpolated from HA's position + timestamp.
+            const Player &p = player();
+            int64_t now_ms = 0;
+            ESPTime t = id(ha_time).now();
+            if (t.is_valid()) now_ms = (int64_t) t.timestamp * 1000;
+            int64_t pos = has_media(p.state)
+                ? progress_ms(p.position_s, p.position_at_ms, now_ms,
+                              p.duration_s, p.state == PlayState::PLAYING)
+                : -1;
+            render_progress(progress_scaled(pos, p.duration_s, PROGRESS_SCALE));
+          }
+          if (lvl <= id(screen)) return;
+          id(screen) = lvl;
+          if (ui().picker_open) {
+            id(picker_timer).stop();
+            close_picker();
+          }
+          id(list_close).execute();
+          if (lvl == 1)
+            id(bl_dim).execute();
+          else
+            id(bl_off).execute();
+
+# ------------------------------------------------------------------ look
+# Album art fills the round panel. A shade darkens it when paused/idle, a
+# bottom scrim carries title and artist, and the volume is a thin outer
+# ring that turns Spotify green and bright while the knob moves.
+# Boot screen record (200x200, drawn for this project)
+image:
+  - file: boot_record.png
+    id: boot_record
+    type: RGB565
+
+font:
+  - id: f_title
+    file:
+      type: gfonts
+      family: Inter
+      weight: 600
+    size: 26
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
+    # GF_Latin_Core lists a combining accent (U+030B) Inter lacks
+    ignore_missing_glyphs: true
+  - id: f_artist
+    file:
+      type: gfonts
+      family: Inter
+      weight: 400
+    size: 20
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
+  - id: f_small
+    file:
+      type: gfonts
+      family: Inter
+      weight: 600
+    size: 14
+    bpp: 4
+    glyphsets: [GF_Latin_Core]
+    ignore_missing_glyphs: true
+  - id: f_vol
+    file:
+      type: gfonts
+      family: Inter Tight
+      weight: 600
+    size: 76
+    bpp: 4
+    glyphs: "0123456789"
+
+lvgl:
+  id: lv
+  displays: [lcd]
+  touchscreens:
+    - touchscreen_id: touch
+      long_press_time: ${long_press_time}
+  buffer_size: 25%
+  color_depth: 16
+  default_font: f_artist
+  bg_color: 0x000000
+  theme:
+    obj:
+      border_width: 0
+      pad_all: 0
+      scrollable: false
+    label:
+      text_color: 0xF4F1EC
+      text_align: CENTER
+  pages:
+    - id: main_page
+      bg_color: 0x000000
+      bg_opa: cover
+      scrollable: false
+      widgets:
+        # Placeholder record, shown while there is no album art
+        - obj:
+            id: art_placeholder_holder
+            align: CENTER
+            width: 360
+            height: 360
+            bg_opa: TRANSP
+            clickable: false
+            widgets:
+              - obj:
+                  id: art_placeholder
+                  align: CENTER
+                  width: 236
+                  height: 236
+                  radius: 118
+                  bg_color: 0x141619
+                  border_width: 3
+                  border_color: 0x2A2E33
+                  clickable: false
+                  widgets:
+                    - obj:
+                        align: CENTER
+                        width: 150
+                        height: 150
+                        radius: 75
+                        bg_opa: TRANSP
+                        border_width: 1
+                        border_color: 0x22262B
+                        clickable: false
+                    - obj:
+                        align: CENTER
+                        width: 44
+                        height: 44
+                        radius: 22
+                        bg_color: 0x1ED760
+                        bg_opa: 70%
+                        clickable: false
+        # Album art: on_boot creates the lv_image in here; the art task
+        # (media_knob_art.h) fills it. Hidden until the first art is ready.
+        - obj:
+            id: art_holder
+            align: CENTER
+            width: 360
+            height: 360
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            radius: 0
+            scrollable: false
+            clickable: false
+        # Paused / idle shade
+        - obj:
+            id: art_shade
+            align: CENTER
+            width: 360
+            height: 360
+            bg_color: 0x000000
+            bg_opa: 0%
+            clickable: false
+        # Bottom scrim behind title/artist
+        - obj:
+            align: BOTTOM_MID
+            width: 360
+            height: 190
+            bg_color: 0x000000
+            bg_grad_color: 0x000000
+            bg_grad_dir: VER
+            bg_main_opa: 0%
+            bg_grad_opa: 88%
+            clickable: false
+        # Playlist name, top (hidden without a playlist)
+        - label:
+            id: lbl_playlist
+            align: TOP_MID
+            y: 38
+            width: SIZE_CONTENT
+            text: ""
+            text_font: f_small
+            text_color: 0xD8D4CC
+            text_letter_space: 1
+            bg_color: 0x000000
+            bg_opa: 55%
+            radius: 10
+            pad_left: 10
+            pad_right: 10
+            pad_top: 3
+            pad_bottom: 3
+            hidden: true
+        # Battery low (< ${battery_low_pct} %, not on USB), top edge
+        - label:
+            id: lbl_battery
+            align: TOP_MID
+            y: 16
+            text: "\uF244"  # LV_SYMBOL_BATTERY_EMPTY
+            text_font: montserrat_14
+            text_color: 0xFF5A36
+            hidden: true
+        # Active Spotify Connect device, bottom: in the gap of the volume
+        # ring between max and min
+        - label:
+            id: lbl_source
+            align: CENTER
+            y: 155
+            width: 140
+            long_mode: DOT
+            text: ""
+            text_font: f_small
+            text_color: 0x9A968F
+            text_letter_space: 1
+        - label:
+            id: lbl_status
+            align: CENTER
+            y: 0
+            text: "No connection"
+            text_font: f_title
+            text_color: 0x9A968F
+            hidden: true
+        - label:
+            id: lbl_title
+            align: CENTER
+            y: 80
+            width: 270
+            long_mode: DOT
+            text: ""
+            text_font: f_title
+        - label:
+            id: lbl_artist
+            align: CENTER
+            y: 114
+            width: 228
+            long_mode: DOT
+            text: ""
+            text_font: f_artist
+            text_color: 0xC9C5BD
+        # Track progress (interpolated 1x/s), shuffle left, repeat right
+        - bar:
+            id: bar_progress
+            align: CENTER
+            y: 136
+            width: 130
+            height: 3
+            min_value: 0
+            max_value: 130  # = PROGRESS_SCALE in media_knob_ui.h
+            value: 0
+            hidden: true
+            clickable: false
+            bg_color: 0xF4F1EC
+            bg_opa: 22%
+            radius: 2
+            indicator:
+              bg_color: 0xF4F1EC
+              bg_opa: 85%
+              radius: 2
+        - label:
+            id: lbl_shuffle
+            align: CENTER
+            x: -84
+            y: 136
+            text: "\uF074"  # LV_SYMBOL_SHUFFLE
+            text_font: montserrat_14
+            text_color: 0x6E6C75
+            hidden: true
+        - label:
+            id: lbl_repeat
+            align: CENTER
+            x: 84
+            y: 136
+            text: "\uF079"  # LV_SYMBOL_LOOP
+            text_font: montserrat_14
+            text_color: 0x6E6C75
+            hidden: true
+        # Play / pause / next symbol
+        - label:
+            id: lbl_icon
+            align: CENTER
+            y: -14
+            width: 96
+            height: 96
+            radius: 48
+            pad_top: 22
+            bg_color: 0x000000
+            bg_opa: 55%
+            text: ""
+            text_font: montserrat_48
+            hidden: true
+        # Volume ring on the outer edge
+        - arc:
+            id: vol_arc
+            align: CENTER
+            width: 352
+            height: 352
+            start_angle: 135
+            end_angle: 45
+            min_value: 0
+            max_value: 100
+            value: 0
+            adjustable: false
+            clickable: false
+            arc_width: 8
+            arc_color: 0x000000
+            arc_opa: 55%
+            arc_rounded: true
+            indicator:
+              arc_width: 8
+              arc_color: 0xF4F1EC
+              arc_opa: 43%  # = ring_idle_opa 110/255
+              arc_rounded: true
+            knob:
+              bg_opa: TRANSP
+              pad_all: 0
+        # Volume % bubble, shown while turning
+        - obj:
+            id: vol_bubble
+            align: CENTER
+            y: -14
+            width: 150
+            height: 150
+            radius: 75
+            bg_color: 0x000000
+            bg_opa: ${bubble_bg_opa}
+            clickable: false
+            hidden: true
+            widgets:
+              - label:
+                  id: vol_label
+                  align: CENTER
+                  y: -6
+                  text: "0"
+                  text_font: f_vol
+                  text_opa: ${bubble_text_opa}
+              - label:
+                  align: CENTER
+                  y: 44
+                  text: "%"
+                  text_font: f_small
+                  text_color: 0x9A968F
+                  text_opa: ${bubble_text_opa}
+        # Source picker (long press)
+        - obj:
+            id: picker
+            align: CENTER
+            width: 360
+            height: 360
+            bg_color: 0x000000
+            bg_opa: 90%
+            clickable: false
+            hidden: true
+            widgets:
+              - label:
+                  align: CENTER
+                  y: -100
+                  text: "PLAY ON"
+                  text_font: f_small
+                  text_color: 0x9A968F
+                  text_letter_space: 2
+              - label:
+                  id: pick_prev
+                  align: CENTER
+                  y: -48
+                  width: 260
+                  long_mode: DOT
+                  text: ""
+                  text_color: 0x6E6C75
+              - label:
+                  id: pick_cur
+                  align: CENTER
+                  y: 0
+                  width: 280
+                  long_mode: DOT
+                  text: ""
+                  text_font: f_title
+              - label:
+                  id: pick_next
+                  align: CENTER
+                  y: 48
+                  width: 260
+                  long_mode: DOT
+                  text: ""
+                  text_color: 0x6E6C75
+              - label:
+                  align: CENTER
+                  y: 104
+                  text: "Tap to choose"
+                  text_font: f_small
+                  text_color: 0x6E6C75
+        # Playlists (swipe up): the current row in the middle
+        - obj:
+            id: list_box
+            align: CENTER
+            width: 360
+            height: 360
+            bg_color: 0x000000
+            bg_opa: 92%
+            clickable: false
+            hidden: true
+            widgets:
+              - label:
+                  id: list_title
+                  align: CENTER
+                  y: -128
+                  text: ""
+                  text_font: f_small
+                  text_color: 0x1ED760
+                  text_letter_space: 2
+              - label:
+                  id: list_row0
+                  align: CENTER
+                  y: -84
+                  width: 230
+                  long_mode: DOT
+                  text: ""
+                  text_color: 0x4A4850
+              - label:
+                  id: list_row1
+                  align: CENTER
+                  y: -44
+                  width: 270
+                  long_mode: DOT
+                  text: ""
+                  text_color: 0x6E6C75
+              - label:
+                  id: list_row2
+                  align: CENTER
+                  y: 0
+                  width: 290
+                  long_mode: DOT
+                  text: ""
+                  text_font: f_title
+              - label:
+                  id: list_row3
+                  align: CENTER
+                  y: 44
+                  width: 270
+                  long_mode: DOT
+                  text: ""
+                  text_color: 0x6E6C75
+              - label:
+                  id: list_row4
+                  align: CENTER
+                  y: 84
+                  width: 230
+                  long_mode: DOT
+                  text: ""
+                  text_color: 0x4A4850
+              - label:
+                  id: list_count
+                  align: CENTER
+                  y: 128
+                  text: ""
+                  text_font: f_small
+                  text_color: 0x6E6C75
+        # Transparent layer on top that takes all touches
+        - obj:
+            id: touch_layer
+            align: CENTER
+            width: 100%
+            height: 100%
+            bg_opa: TRANSP
+            # LVGL sends a gesture to the first ancestor without
+            # GESTURE_BUBBLE; with the default (bubble) the screen got the
+            # swipes and the release counted as a tap. Not scrollable
+            # either: a drag that starts a scroll is never a gesture.
+            gesture_bubble: false
+            scrollable: false
+            # A swipe also ends in a short click / long press on release;
+            # gesture_seen (reset on each press) suppresses those.
+            on_press:
+              - lambda: id(gesture_seen) = false;
+            on_short_click:
+              - lambda: |-
+                  if (!id(ui_ready) || millis() < id(swallow_until)) return;
+                  if (id(gesture_seen)) return;
+                  if (media_knob::browser().open) {
+                    id(list_choose).execute();
+                    return;
+                  }
+                  if (media_knob::ui().picker_open) {
+                    id(picker_select).execute();
+                    return;
+                  }
+                  if (id(tap_wait).is_running()) {
+                    id(tap_wait).stop();
+                    id(do_next).execute();
+                  } else {
+                    id(tap_wait).execute();
+                  }
+            on_long_press:
+              - lambda: |-
+                  if (!id(ui_ready) || millis() < id(swallow_until)) return;
+                  if (id(gesture_seen)) return;
+                  id(tap_wait).stop();
+                  if (media_knob::browser().open) return;
+                  if (media_knob::ui().picker_open) {
+                    id(picker_timer).stop();
+                    media_knob::close_picker();
+                    return;
+                  }
+                  id(picker_show).execute();
+            on_swipe_up:
+              - lambda: |-
+                  id(gesture_seen) = true;
+                  ESP_LOGI("gesture", "Swipe up");
+                  if (!id(ui_ready) || millis() < id(swallow_until)) return;
+                  id(tap_wait).stop();
+                  if (media_knob::browser().open || media_knob::ui().picker_open)
+                    return;
+                  id(list_open).execute();
+            on_swipe_down:
+              - lambda: |-
+                  id(gesture_seen) = true;
+                  ESP_LOGI("gesture", "Swipe down");
+                  if (!id(ui_ready) || millis() < id(swallow_until)) return;
+                  id(tap_wait).stop();
+                  if (media_knob::ui().picker_open) {
+                    id(picker_timer).stop();
+                    media_knob::close_picker();
+                  }
+                  id(list_close).execute();
+            on_swipe_left:
+              - lambda: |-
+                  id(gesture_seen) = true;
+                  ESP_LOGI("gesture", "Swipe left");
+                  if (!id(ui_ready) || millis() < id(swallow_until)) return;
+                  id(tap_wait).stop();
+                  if (media_knob::browser().open || media_knob::ui().picker_open)
+                    return;
+                  id(do_next).execute();
+            on_swipe_right:
+              - lambda: |-
+                  id(gesture_seen) = true;
+                  ESP_LOGI("gesture", "Swipe right");
+                  if (!id(ui_ready) || millis() < id(swallow_until)) return;
+                  id(tap_wait).stop();
+                  if (media_knob::browser().open || media_knob::ui().picker_open)
+                    return;
+                  id(do_prev).execute();
+        # Boot screen, on top of everything until the first player state
+        # arrives from Home Assistant (hidden by render_track).
+        - obj:
+            id: boot_splash
+            align: CENTER
+            width: 360
+            height: 360
+            radius: 180
+            bg_color: 0x000000
+            bg_opa: cover
+            border_width: 0
+            pad_all: 0
+            scrollable: false
+            widgets:
+              - image:
+                  align: CENTER
+                  y: -40
+                  src: boot_record
+              - label:
+                  align: CENTER
+                  y: 96
+                  text: "Media Knob"
+                  text_font: f_title
+                  text_color: 0xF4F1EC
+              - label:
+                  id: boot_status
+                  align: CENTER
+                  y: 126
+                  text: "Connecting to Home Assistant"
+                  text_font: f_small
+                  text_color: 0x9A968F
+              - spinner:
+                  align: CENTER
+                  y: 154
+                  width: 22
+                  height: 22
+                  spin_time: 1200ms
+                  arc_length: 90deg
+                  arc_width: 3
+                  arc_color: 0x1ED760
+                  arc_rounded: true
+                  indicator:
+                    arc_width: 3
+                    arc_color: 0x1ED760
+                  bg_opa: transp

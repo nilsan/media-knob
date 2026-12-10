@@ -1,0 +1,256 @@
+# Media Knob: design and internals
+
+Setup and controls are in the [README](../README.md). This file explains
+how it works inside.
+
+`media-knob.yaml` turns the Guition JC3636F118 knob into a
+now-playing display and volume knob for Spotify. The album art fills the
+round screen, with title and artist on a dark scrim at the bottom. The
+volume is a thin ring around the edge, open at the bottom; the playing
+Spotify Connect device (e.g. "Office PC") sits in that gap. Below the artist is
+a thin track-progress bar with the shuffle (left) and repeat (right)
+icons, green when on. A pill at the top shows the playlist name.
+A small red battery icon appears at the top edge when the battery is low.
+
+The only data source is Home Assistant's Spotify integration, so it follows
+Spotify on whatever device plays (phone, PC, speaker).
+
+Files:
+
+| File | What |
+|---|---|
+| `media-knob.yaml` | the device: inputs, scripts, LVGL layout |
+| `source_ha.yaml` | HA media_player attributes, HA actions (incl. browse with response template) |
+| `media_knob_logic.h` | pure logic: volume stepping and clamping, volume send/settle state machine, art URL, art pipeline (JPEG scale choice, centre crop, bilinear RGB565 resample, newest-URL-wins job queue, double-buffer handoff), UTF-8 clean-up and ellipsis, HA list parsing, screen idle levels, ring fade, battery % and low alarm, HA time parsing, progress interpolation, refresh pacing, playlist list model, redraw band planning |
+| `media_knob_ui.h` | LVGL glue (only called after `ui_ready`), redraw bands |
+| `media_knob_art.h` | album-art task on core 0: download, JPEG decode, resample, handoff to the loop |
+| `components/media_knob_art/` | build dependencies of the art task only (esp_http_client, JPEGDEC, lv_image); `media_knob_art:` in the YAML |
+| `tests/test_media_knob.cpp` | host tests for `media_knob_logic.h` (`sh tests/run.sh`) |
+
+## Home Assistant interface
+
+### Entities and attributes read
+
+From `${media_entity}`: the state (`playing`, `paused`, `idle`, `off`) and
+the attributes `media_title`, `media_artist`, `media_album_name`,
+`entity_picture`, `volume_level`, `source` (the active Spotify Connect
+device), `source_list` (devices Spotify can see), `media_playlist`,
+`shuffle`, `repeat`, `media_duration`, `media_position` and
+`media_position_updated_at`. A `homeassistant` time source gives the
+device the wall clock for the progress bar.
+
+Actions called: `media_player.volume_set`, `media_player.media_play_pause`,
+`media_player.media_next_track`, `media_player.media_previous_track`,
+`media_player.select_source`, `media_player.browse_media` (with
+`capture_response`), `media_player.play_media` and
+`homeassistant.update_entity`.
+
+HA's ESPHome integration sends nothing when an attribute disappears, so the
+playlist pill can keep showing an old playlist after playback moves to
+something without one (e.g. a single track from search), until the next
+playlist starts.
+
+### Faster updates (`refresh_interval`)
+
+HA's Spotify integration polls Spotify only about every 30 s, so a track
+changed on the phone used to show up late. While the screen is on (not
+dimmed or off) and something is playing or paused, the knob calls
+`homeassistant.update_entity` on the entity every `refresh_interval` (5 s).
+It also calls it once about 1 s after its own play/pause, next, previous
+and playlist play, and once when the screen wakes. It never calls it per
+knob step, and not at all while dimmed or off. HA debounces these refresh
+requests (about 10 s between real Spotify polls in practice), so the real
+rate is lower than the setting.
+
+The device exposes nothing new to HA beyond the shared board entities.
+
+## Controls
+
+| Input | Action |
+|---|---|
+| Knob | Volume ±`volume_step` (2 %) per detent. The ring turns green and brighter, and the % appears in the middle. Both stay translucent so the album art shows through: the ring at most `ring_active_opa` (128/255, 50 %), the % bubble background `bubble_bg_opa` (45 %) and its digits `bubble_text_opa` (65 %). End-stop bump (`haptic_limit`) at 0 % and at `volume_max`. No tick per detent: the encoder clicks by itself. |
+| Tap | Play/pause, after a `double_tap_window` (320 ms) wait. Confirm click. A pause symbol stays on while paused. |
+| Double tap | Next track. Confirm click. |
+| Swipe left / right | Next / previous track. Confirm click. |
+| Swipe up | Playlist list (see below). |
+| Long press | Source picker: the knob scrolls the Spotify Connect devices, a tap selects one (confirm click), and a long press or `picker_timeout` (8 s) closes the picker. The active device is shown in green. With no device list, the long press gives a limit bump. |
+| Idle | The screen dims after `dim_after_s` (60 s) and turns off after `off_after_s` (300 s). The first touch or detent only wakes the screen. |
+
+**Cover frames.** Some covers have a thin light frame baked in, sometimes
+with a coloured rule inside it; the round screen shows it as four slivers
+where the circle touches the square's edges. Detecting frames proved
+unreliable (a real frame was found on one side and missed on another,
+while white background art was taken for a frame and its title cut off).
+So every cover is zoomed in evenly by 7 % (`ART_ZOOM_PCT`, 3.5 % per side),
+which hides frames up to that depth (seen so far: 1–3 %) and never crops
+one side more than another. The square's corners are outside the circle
+anyway.
+
+**Key-press volume (NVIDIA Shield → receiver over CEC).** Spotify's
+volume for the Shield is an absolute level that the Shield
+turns into a slow train of CEC steps to the receiver. When `step_source`
+is playing, the knob instead sends one `media_player.volume_up/down` per
+detent to `step_entity` (the Shield's Android TV Remote
+entity), exactly like the Shield remote's volume keys. Steps go out one
+per `step_gap_ms` (100 ms), at most `step_max_pending` (6) queued. The latest
+input wins: turning back cancels what is queued the other way, and steps
+not sent within `step_expire_ms` (400 ms) of the last detent are dropped, so
+nudging the knob here and there never builds a backlog. The receiver reports no level
+back, so the ring is hidden and a speaker icon flashes per detent.
+
+**Devices that refuse remote volume (phones).** Spotify does not allow
+volume control on some Connect devices, typically phones; HA then clears
+the `volume_set` bit (4) in the entity's `supported_features` (444983 →
+444979) and reports a stale `volume_level`. The knob reads that bit: the
+ring is hidden, and turning gives the end-stop bump and a crossed-speaker
+icon instead of sending anything. It comes back when playback moves to a
+device that allows it.
+
+
+### Playlist list (swipe up)
+
+Swipe up opens the user's Spotify playlists (`media_player.browse_media`
+on `current_user_playlists`). The knob scrolls (the current row is in the
+middle, big; end-stop bump at both ends, no tick per row), a tap plays the
+playlist (`media_player.play_media`), and swipe down or `list_timeout`
+(10 s) without input returns to the now-playing view. The list shows at
+most `list_max` (20) playlists, in Spotify's order. A fetched list is
+reused for `list_cache_s` (300 s); after that, or after an error, opening
+fetches again.
+
+The browse call is non-blocking. HA renders a `response_template` that
+trims the answer to one short line per playlist
+(`<flags>|<type>|<id>|<title>`), so the knob only parses about 1–2 kB
+(`parse_browse` in `media_knob_logic.h`). HA's Spotify integration does not
+expose the play queue ("next up"), so playlists are the closest thing.
+
+A swipe in LVGL also ends in a release, which would count as a tap; a flag
+set by the gesture and cleared on the next press suppresses that tap or
+long press. Gestures are logged at INFO (`[gesture] Swipe up` etc.).
+
+### Battery
+
+`battery_voltage` (common/board.yaml) reads the supply rail through a
+divider and the S31's uncalibrated ADC. The factory divider constants
+(×1.667) read 5.0–5.2 V on battery, which a Li-ion cell can't be, so the
+scale was fitted on a discharge test instead: 5.19 V raw just after
+unplugging a full cell ≈ 4.17 V, giving ×1.34. On battery it now reads the
+cell voltage (≤ ~4.2 V); on USB the rail reads ~4.4 V, so anything above
+4.3 V counts as USB power. Check the scale when the battery runs flat: the
+last reading should be around 3.3–3.4 V, where the board stops.
+
+The voltage maps to a charge estimate with a typical Li-ion curve
+(4.20 V = 100 %, 3.74 V = 20 %, 3.00 V = 0 %). Home Assistant gets a
+**Battery** % entity (unknown while on USB) and a **USB Power** entity. The
+small red icon on screen appears below `battery_low_pct` (20 %) and goes
+away again at 25 % or when USB is plugged in (hysteresis, so it does not
+flicker).
+
+### Boot screen
+
+Until the first player state arrives from Home Assistant, a boot screen
+covers everything: a record (`boot_record.png`), "Media Knob",
+"Connecting to Home Assistant" and a small spinner. After 30 s without
+contact the text changes to "Can't reach Home Assistant".
+
+Paused or idle players darken the art. With no player, the screen shows
+"Nothing playing", or "No connection" when the state is unknown after
+boot. Without art there is a placeholder
+record.
+
+### Album art pipeline
+
+ESPHome's loop task (LVGL, touch, knob, API) runs on core 1, and a tap
+(~100 ms) is lost inside any long loop gap. ESPHome's `online_image` ran the
+whole art load in the loop: a 250 KB, 640×640 JPEG gave 150–290 ms gaps while
+downloading and one ~2 s gap while decoding (per-pixel callback + resize),
+so taps and swipes failed after boot and on every track change.
+
+The art now never touches the loop until it is finished
+(`media_knob_art.h`):
+
+1. `media_changed` builds the URL (`art_url`); when it changed it calls
+   `art_request(url)`. Newest URL wins: each request bumps a generation
+   (`ArtJobs`), and the task drops a stale job between HTTP reads or before
+   decoding. An empty URL (nothing playing) cancels and shows the
+   placeholder at once.
+2. A FreeRTOS task pinned to **core 0 at priority 1** (below Wi-Fi/lwIP)
+   downloads with `esp_http_client` into a PSRAM buffer (Content-Length or
+   growing; limit `ART_MAX_BYTES` 1 MB, 5 s read timeout; https uses the
+   certificate bundle).
+3. JPEGDEC decodes at a reduced scale (`art_jpeg_scale`: the largest of
+   1/2, 1/4, 1/8 that keeps the shorter side ≥ 85 % of 360 px, so 640 → 320)
+   in RGB565 little-endian (LVGL's native RGB565) into a PSRAM buffer. A
+   non-square image is centre-cropped; `art_resample` scales it bilinearly
+   to 360×360 into one of two PSRAM output buffers, never the one the
+   lv_image shows (`ArtHandoff`). Progressive JPEGs are not supported
+   (Spotify covers are baseline).
+4. The 50 ms interval calls `art_poll()`: under a portMUX it takes a ready
+   frame for the current request and only points the lv_image at that
+   buffer's `lv_image_dsc_t` (no copy). The old art stays up until the new
+   one is ready; a failed load shows the placeholder.
+
+Measured (640×640 covers, 75–250 KB from HA's media proxy on the LAN):
+download 120–280 ms and decode+scale 110–180 ms on core 0, with no loop gap
+from either. Redrawing the new art is a full-screen redraw (60–80 ms in one
+go); it is drawn in four bands, ~20–25 ms each, with the loop running in
+between (see "Redraw bands" below).
+
+The task is parked (`art_stop_and_wait`) on `ota.on_begin` and
+`esphome.on_shutdown`, and resumed on `ota.on_error`: a core-0 task
+touching PSRAM across the OTA flash write crashed the board in an earlier
+project. The lv_image
+is created in `on_boot` (priority -100, before `ui_ready` is set) inside the
+`art_holder` obj, since there is no static image source;
+`components/media_knob_art` asks LVGL's codegen for `lv_image` support.
+
+### Redraw bands
+
+LVGL renders a refresh in the main loop, and a full-screen redraw (new art,
+the pause shade, the ring changing brightness: a style change invalidates the
+whole 352 px ring) took 60–85 ms, long enough to lose a tap. `bands_install`
+(`media_knob_ui.h`, called in `on_boot`) splits every refresh bigger than one
+draw buffer (`buffer_size: 25%`, 90 rows) into bands of rows: one band per
+refresh, the rest is invalidated again and follows on the next loop pass. A
+full redraw is now four refreshes of ~20–25 ms; the screen still updates top
+to bottom in about the same time. The band planning (`plan_band`,
+`split_rect`) is in `media_knob_logic.h` and host-tested. See
+docs/threading.md.
+
+### Volume traffic
+
+The ring follows the knob at once. HA gets the first change immediately,
+then at most one call per `send_interval_ms` (350 ms) with the newest value.
+After the knob stops, the final value is sent once more after
+`settle_resend_ms` (1 s). Readback from HA is ignored while a call is in
+flight and for `echo_hold_ms` (1.5 s) afterwards, so the ring does not jump
+back to echoes of intermediate values. If Spotify refuses the change (no
+active device, no Premium), the ring snaps back to HA's value after the
+hold. Volume changes made elsewhere show up when the knob is idle.
+
+## Things to check on the hardware
+
+- **Knob direction**: clockwise should raise the volume. If not, set
+  `knob_direction: "-1"`.
+- **Art colours**: the image is RGB565 little-endian (LVGL 9's native
+  format; JPEGDEC `RGB565_LITTLE_ENDIAN`). If the colours look swapped,
+  use `RGB565_BIG_ENDIAN` in `art_decode`.
+- **Art download**: each load logs `[media_knob.art] <bytes>, 640x640 /2 ->
+  360 px: download … ms, decode+scale … ms`. A warning ("connect failed",
+  "HTTP 4xx", "failed after …") means the knob cannot reach `ha_base_url`
+  (hairpin NAT, TLS) or the proxy token expired. Try the LAN URL.
+- **Memory**: two art buffers of 360×360×2 ≈ 253 KB each in PSRAM, plus
+  the download (file size, ≤ 1 MB) and the half-scale decode (320×320×2)
+  while a load runs. The JPEG decoder object (~18 KB) goes in internal
+  RAM when there is room (logged at boot).
+- **Source names**: HA sends `source_list` as a Python list repr.
+  `parse_list` handles quotes and escapes. Check that device names with
+  `'` or æøå show correctly in the picker.
+- **Tap vs. double tap**: if a single tap feels slow, shorten
+  `double_tap_window`. If double taps register as two play/pause taps,
+  lengthen it.
+- **Swipes**: swipe up opens the playlists, down closes them, left/right
+  skip tracks. Check the log for `[gesture] Swipe …` lines; if a direction
+  is mirrored, swap the handlers on `touch_layer`.
+- **Font**: titles use Inter with `GF_Latin_Core`, which covers æøå and
+  most Latin scripts. Other scripts (CJK, emoji) render as gaps.
