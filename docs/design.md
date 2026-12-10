@@ -155,6 +155,32 @@ small red icon on screen appears below `battery_low_pct` (20 %) and goes
 away again at 25 % or when USB is plugged in (hysteresis, so it does not
 flicker).
 
+### Power (light idle)
+
+The screen dims after `dim_after_s` (60 s) and goes dark after
+`off_after_s` (300 s). 1.5 s after it goes dark the knob enters **light
+idle**:
+
+- LVGL is paused (`lvgl.pause`), so nothing is rendered.
+- The CPU may drop from 320 MHz to `idle_mhz` (40 MHz). ESP-IDF power
+  management (`CONFIG_PM_ENABLE`) runs the CPU at the low clock unless a
+  `CPU_FREQ_MAX` lock is held; the knob holds one while awake and releases
+  it in light idle (`media_knob_power.h`). The Wi-Fi driver takes its own
+  locks while it works, so Wi-Fi and the HA connection stay up.
+- HA polling (`refresh_interval`) already stops while the screen is off.
+
+Any touch or knob turn leaves light idle at once (`wake`): the lock is
+taken back, LVGL resumes and redraws, and since HA kept pushing state the
+screen is already current. An OTA update leaves light idle first.
+
+Measured with `CONFIG_PM_PROFILING`: in light idle the CPU sits at 53 MHz,
+not 40, because the encoder's PCNT unit holds the APB clock at its maximum;
+it runs at 320 MHz only while a task has work (about 6–9 % of the time).
+
+Planned next (see the todo): deep sleep after a longer time with nothing
+playing, woken by the knob (encoder pins 6/7 are deep-sleep wake pins; the
+touch interrupt on pin 8 is not) or by a timer to check in with HA.
+
 ### Boot screen
 
 Until the first player state arrives from Home Assistant, a boot screen

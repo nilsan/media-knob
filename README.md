@@ -18,7 +18,9 @@ on whichever device is playing: computer, phone, TV box or speaker.
 - Swipe up = your playlists (including Liked Songs): scroll with the knob,
   tap to play.
 - Long press = choose the Spotify Connect device to play on.
-- The screen dims after 1 min and turns off after 5 min.
+- The screen dims after 1 min and turns off after 5 min. With the screen off
+  the knob idles at a low CPU clock to save battery; any touch or turn wakes
+  it instantly.
 
 Everything goes through Home Assistant's Spotify integration. The knob
 never talks to Spotify itself, so it needs no Spotify credentials and it

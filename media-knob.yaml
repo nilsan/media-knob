@@ -54,6 +54,8 @@ substitutions:
   # Screen
   dim_after_s: "60"
   off_after_s: "300"
+  # CPU clock while the screen is off (light idle); 320 MHz when awake.
+  idle_mhz: "40"
   dim_brightness: 10%
 
   # Volume ring: full brightness (accent) while turning and for hold_ms
@@ -92,6 +94,13 @@ substitutions:
   list_timeout: 10s
   list_cache_s: "300"
 
+# Power management: lets the CPU drop to ${idle_mhz} MHz in light idle
+# (media_knob_power.h).
+esp32:
+  framework:
+    sdkconfig_options:
+      CONFIG_PM_ENABLE: y
+
 packages:
   base: !include common/base.yaml
   board: !include common/board.yaml
@@ -103,6 +112,7 @@ esphome:
     - media_knob_logic.h
     - media_knob_ui.h
     - media_knob_art.h
+    - media_knob_power.h
   # Park the art task before any restart (OTA end, HA restart button).
   on_shutdown:
     - lambda: media_knob::art_stop_and_wait(300);
@@ -163,6 +173,7 @@ esphome:
           u.artist_chars = ${artist_chars};
           sender().configure(${send_interval_ms}, ${settle_resend_ms},
                              ${echo_hold_ms});
+          power_init(320, ${idle_mhz});
           id(last_input) = millis();
           id(ui_ready) = true;
       - script.execute: media_changed
@@ -275,7 +286,10 @@ media_knob_art:
 ota:
   - id: !extend ota_esphome
     on_begin:
-      - lambda: media_knob::art_stop_and_wait(300);
+      - script.stop: idle_enter
+      - lambda: |-
+          media_knob::power_set_idle(false);
+          media_knob::art_stop_and_wait(300);
     on_error:
       - lambda: media_knob::art_set_running(true);
 
@@ -288,7 +302,15 @@ script:
           condition:
             lambda: return id(screen) != 0;
           then:
-            - lambda: id(screen) = 0;
+            - script.stop: idle_enter
+            - lambda: |-
+                id(screen) = 0;
+                media_knob::power_set_idle(false);
+            - if:
+                condition: lvgl.is_paused
+                then:
+                  - lvgl.resume:
+                  - lambda: lv_obj_invalidate(lv_screen_active());
             - light.turn_on:
                 id: backlight
                 brightness: 100%
@@ -311,6 +333,21 @@ script:
       - light.turn_off:
           id: backlight
           transition_length: 1s
+      - script.execute: idle_enter
+
+  # Light idle once the screen is dark: LVGL stops rendering and the CPU
+  # may drop to ${idle_mhz} MHz. Wi-Fi and the HA connection stay up, so
+  # `wake` is instant and the UI is already current.
+  - id: idle_enter
+    mode: restart
+    then:
+      - delay: 1500ms
+      - if:
+          condition:
+            lambda: return id(screen) == 2;
+          then:
+            - lvgl.pause:
+            - lambda: media_knob::power_set_idle(true);
 
   - id: knob_step
     mode: queued
