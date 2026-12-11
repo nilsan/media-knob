@@ -1,6 +1,13 @@
 # Zigbee check-ins: research and design notes
 
-Status: research only, nothing implemented. Written December 2026 against
+Status (branch `zigbee`): spike B works. The knob joins Zigbee2MQTT as a
+sleepy end device next to Wi-Fi (common/zigbee.yaml); z2m/media-knob.mjs
+names its entities; HA wakes it through the Wake switch within about a
+second. Not done: CPU light-sleep standby with Wi-Fi off. The 802.15.4 driver
+logs "sleep retention attach error" at boot on the S31, which needs a look
+before that. The rest of this document is the original research.
+
+Originally research only. Written December 2026 against
 ESPHome 2026.10.2, ESP-IDF 6.1.0 and the ESPHome 2026.11 docs; ESPHome is now
 2026.11.3 (see section 7, which supersedes the deep-sleep check-in plan).
 Claims that come from reading code or datasheets are marked as such; claims
