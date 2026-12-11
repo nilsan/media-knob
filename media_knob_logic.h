@@ -564,6 +564,49 @@ inline Screen screen_level(uint32_t idle_ms, uint32_t dim_after_ms, uint32_t off
   return Screen::ON;
 }
 
+// ---------------------------------------------------------------- tap
+// What a single tap does. Spotify drops the session about 10 min after a
+// pause (HA state idle) and play/pause then does nothing: resume on the
+// device last played on if it is still listed, else let the user pick.
+enum class TapAction { TOGGLE, RESUME_ON, PICK };
+
+inline bool session_gone(PlayState s) { return s == PlayState::IDLE || s == PlayState::OFF; }
+
+inline TapAction tap_action(PlayState s, const std::vector<std::string> &sources, const std::string &last) {
+  if (!session_gone(s)) return TapAction::TOGGLE;
+  if (!last.empty() && find_index(sources, last) >= 0) return TapAction::RESUME_ON;
+  if (!sources.empty()) return TapAction::PICK;
+  return TapAction::TOGGLE;
+}
+
+// ---------------------------------------------------------------- deep sleep
+// Whether to go to deep sleep now (docs/design.md "Power"). Never on USB,
+// while music plays or with the screen on. After a timer wake-up (check-in)
+// sleep once HA has the fresh battery reading (`reported`, then
+// `hold_ms` for it to arrive), or after `timeout_ms` if HA can't be
+// reached. Otherwise sleep after `sleep_after_ms` without input or music.
+struct SleepIn {
+  bool checkin{false};
+  bool screen_off{false};
+  bool usb{false};
+  bool playing{false};
+  bool reported{false};
+  uint32_t since_boot_ms{0};
+  uint32_t since_report_ms{0};
+  uint32_t idle_ms{0};
+};
+
+inline bool is_playing(PlayState s) { return s == PlayState::PLAYING || s == PlayState::BUFFERING; }
+
+inline bool should_sleep(const SleepIn &s, uint32_t sleep_after_ms, uint32_t hold_ms, uint32_t timeout_ms) {
+  if (s.usb || s.playing || !s.screen_off) return false;
+  if (s.checkin) {
+    if (s.reported && s.since_report_ms >= hold_ms) return true;
+    return s.since_boot_ms >= timeout_ms;
+  }
+  return s.idle_ms >= sleep_after_ms;
+}
+
 // Volume ring brightness after the last knob turn: full for `hold_ms`, then
 // a linear fade over `fade_ms` down to `idle_opa`. 0..255.
 inline uint8_t ring_opa(uint32_t since_turn_ms, uint32_t hold_ms, uint32_t fade_ms, uint8_t idle_opa) {
@@ -634,6 +677,50 @@ inline BatteryView battery_view(float volts, int low_pct) {
   v.status = v.low ? "Battery low" : "On battery";
   v.detail = buf;
   return v;
+}
+
+// One line for the boot screen: "Battery 58 %", "On USB power", or empty
+// while there is no reading yet.
+inline std::string splash_battery_line(const BatteryView &v) {
+  if (!v.known) return "";
+  if (v.usb) return "On USB power";
+  return "Battery " + std::to_string(v.pct) + " %";
+}
+
+// Why the knob started, for the "Last Shutdown" entity. A cold start
+// (power-on reset) is either the power switch or a battery that ran out;
+// the last battery voltage saved to flash before it went off tells which.
+enum class StartKind { POWER_ON, BROWNOUT, CRASH, WATCHDOG, SOFTWARE, DEEP_SLEEP, OTHER };
+
+constexpr float EMPTY_VOLTS = 3.45f;  // below this a cold start means "ran out"
+
+inline std::string start_cause(StartKind k, float last_volts) {
+  const bool known = !std::isnan(last_volts) && last_volts > 0.5f;
+  char v[48] = "";
+  if (known) {
+    if (on_usb(last_volts))
+      std::snprintf(v, sizeof v, " (was on USB)");
+    else
+      std::snprintf(v, sizeof v, " at %.2f V (%d %%)", last_volts, battery_pct(last_volts));
+  }
+  switch (k) {
+    case StartKind::POWER_ON:
+      if (!known) return "Power on";
+      if (!on_usb(last_volts) && last_volts < EMPTY_VOLTS) return std::string("Battery empty") + v;
+      return std::string("Power switch") + v;
+    case StartKind::BROWNOUT: return std::string("Brownout") + v;
+    case StartKind::CRASH: return std::string("Crash") + v;
+    case StartKind::WATCHDOG: return std::string("Watchdog") + v;
+    case StartKind::SOFTWARE: return "Restart (update or software)";
+    case StartKind::DEEP_SLEEP: return "Deep sleep wake-up";
+    default: return std::string("Other") + v;
+  }
+}
+
+// Save the voltage to flash only on a real change (flash wear).
+inline bool volts_worth_saving(float saved, float now) {
+  if (std::isnan(now) || now <= 0.5f) return false;
+  return std::isnan(saved) || std::fabs(now - saved) >= 0.0195f;  // 0.02 V, float-safe
 }
 
 class BatteryAlarm {

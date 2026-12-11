@@ -26,13 +26,13 @@
 # (QMI8658, I2C GPIO42/43, not populated), LCD TE (GPIO19).
 
 external_components:
-  # Local copy of ESPHome's i2s_audio with ESP32-S31 added to its variant
-  # tables (stock 2026.10.2 rejects the S31). Path is relative to the main
+  # Local copies of ESPHome's i2s_audio and deep_sleep, patched for the
+  # ESP32-S31 (stock 2026.10.2 rejects or fails to build them). Path is relative to the main
   # config, i.e. the repository root.
   - source:
       type: local
       path: components
-    components: [i2s_audio, knob_pcnt]
+    components: [i2s_audio, knob_pcnt, deep_sleep]
 
 i2c:
   - id: i2c_bus
@@ -78,6 +78,10 @@ touchscreen:
     i2c_id: i2c_bus
     interrupt_pin: GPIO8
     reset_pin: GPIO9
+    # The driver reads the chip ID 30 ms after reset; the CST816D is not
+    # always ready by then ("Unknown chip ID", touch dead until a restart).
+    # Skip the check: touches work once the chip has booted.
+    skip_probe: true
     transform:
       mirror_x: true
       mirror_y: true

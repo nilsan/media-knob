@@ -98,7 +98,7 @@ Notes:
 
 ## Build notes
 
-- ESPHome 2026.10.2, `framework: esp-idf` version `6.1.0` (native ESP-IDF toolchain, downloaded to
+- ESPHome 2026.11.3 (developed on 2026.10.2), `framework: esp-idf` version `6.1.0` (native ESP-IDF toolchain, downloaded to
   `~/.cache/esphome/idf` on first build). ESPHome warns that this is not the recommended version. That is expected.
 - `components/i2s_audio` is a copy of ESPHome 2026.10.2's `i2s_audio` with ESP32-S31 added to `I2S_PORTS`
   (2, from `I2S_LL_INST_NUM`) and `PDM_VARIANTS`. Stock ESPHome rejects `i2s_audio` on the S31. Drop the

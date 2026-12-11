@@ -223,6 +223,23 @@ script:
           data:
             entity_id: ${media_entity}
             source: !lambda return name;
+  # Start playing on a device after Spotify dropped the session: select it
+  # (a transfer), then play once it is active.
+  - id: src_resume_on
+    mode: restart
+    parameters:
+      name: string
+    then:
+      - homeassistant.action:
+          action: media_player.select_source
+          data:
+            entity_id: ${media_entity}
+            source: !lambda return name;
+      - delay: 1500ms
+      - homeassistant.action:
+          action: media_player.media_play
+          data:
+            entity_id: ${media_entity}
   # Swipe-up list: browse the playlists. HA runs browse_media and the
   # response_template trims the answer to a few short lines (see
   # parse_browse in media_knob_logic.h) before it reaches the knob, so the

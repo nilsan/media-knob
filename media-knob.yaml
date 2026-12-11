@@ -7,8 +7,10 @@
 #   swipe left   next track; swipe right: previous track
 #   swipe up     playlists: knob scrolls, tap plays, swipe down or
 #                ${list_timeout} idle closes
+#   swipe down   battery panel; swipe down again: source picker
 #   long press   source picker: knob scrolls the Spotify Connect devices,
-#                tap selects, long press or ${picker_timeout} closes
+#                tap selects, swipe up, long press or ${picker_timeout}
+#                closes
 #   idle         dims after ${dim_after_s} s, off after ${off_after_s} s;
 #                the first touch or detent only wakes the screen
 #
@@ -56,6 +58,12 @@ substitutions:
   off_after_s: "300"
   # CPU clock while the screen is off (light idle); 320 MHz when awake.
   idle_mhz: "40"
+  # Deep sleep after this long with the screen off, nothing playing and no
+  # USB; wakes on the knob, or every checkin_interval for a quiet check-in.
+  sleep_after_s: "900"
+  # Song change while the screen is dark: light it this long (0 = off).
+  peek_ms: "10000"
+  checkin_interval: 15min
   dim_brightness: 10%
 
   # Volume ring: full brightness (accent) while turning and for hold_ms
@@ -101,6 +109,17 @@ esp32:
     sdkconfig_options:
       CONFIG_PM_ENABLE: y
 
+# Deep sleep (see `go_sleep`); the knob wake-up is set in
+# media_knob_power.h (ESPHome's ext1 option does not list the S31 yet).
+deep_sleep:
+  id: deep
+  sleep_duration: ${checkin_interval}
+
+# Starts off: a normal boot turns it on in on_boot, a check-in keeps it dark.
+light:
+  - id: !extend backlight
+    restore_mode: ALWAYS_OFF
+
 packages:
   base: !include common/base.yaml
   board: !include common/board.yaml
@@ -117,68 +136,123 @@ esphome:
   on_shutdown:
     - lambda: media_knob::art_stop_and_wait(300);
   on_boot:
+    # Before the backlight's LEDC output is set up: release the pin held
+    # low through deep sleep, and note a timer wake-up (check-in).
+    - priority: 1000
+      then:
+        - lambda: |-
+            media_knob::power_boot_release();
+            id(checkin) = media_knob::woke_by_timer();
     # After LVGL has built its widgets. Nothing touches LVGL before
     # ui_ready is set here.
-    priority: -100
-    then:
-      - lambda: |-
-          using namespace media_knob;
-          Ui &u = ui();
-          // The art image is created here (no static src): the art task
-          // points it at its own PSRAM buffers (media_knob_art.h).
-          u.art = lv_image_create(id(art_holder));
-          lv_obj_add_flag(u.art, LV_OBJ_FLAG_HIDDEN);
-          lv_obj_remove_flag(u.art, LV_OBJ_FLAG_CLICKABLE);
-          lv_obj_center(u.art);
-          art_init();
-          // Big redraws in bands of one draw buffer, the loop runs between
-          // them (media_knob_ui.h).
-          bands_install(lv_display_get_default());
-          u.placeholder = id(art_placeholder);
-          u.shade = id(art_shade);
-          u.title = id(lbl_title);
-          u.artist = id(lbl_artist);
-          u.source = id(lbl_source);
-          u.status = id(lbl_status);
-          u.splash = id(boot_splash);
-          u.splash_status = id(boot_status);
-          u.vol_arc = id(vol_arc);
-          u.vol_bubble = id(vol_bubble);
-          u.vol_label = id(vol_label);
-          u.icon = id(lbl_icon);
-          u.picker = id(picker);
-          u.batt = id(batt_panel);
-          u.batt_pct = id(batt_pct);
-          u.batt_unit = id(batt_unit);
-          u.batt_bar = id(batt_bar);
-          u.batt_status = id(batt_status);
-          u.batt_detail = id(batt_detail);
-          u.pick_prev = id(pick_prev);
-          u.pick_cur = id(pick_cur);
-          u.pick_next = id(pick_next);
-          u.playlist = id(lbl_playlist);
-          u.battery = id(lbl_battery);
-          u.progress = id(bar_progress);
-          u.shuffle = id(lbl_shuffle);
-          u.repeat = id(lbl_repeat);
-          u.list = id(list_box);
-          u.list_title = id(list_title);
-          u.list_count = id(list_count);
-          u.list_rows[0] = id(list_row0);
-          u.list_rows[1] = id(list_row1);
-          u.list_rows[2] = id(list_row2);
-          u.list_rows[3] = id(list_row3);
-          u.list_rows[4] = id(list_row4);
-          u.title_chars = ${title_chars};
-          u.artist_chars = ${artist_chars};
-          sender().configure(${send_interval_ms}, ${settle_resend_ms},
-                             ${echo_hold_ms});
-          power_init(320, ${idle_mhz});
-          id(last_input) = millis();
-          id(ui_ready) = true;
-      - script.execute: media_changed
+    - priority: -100
+      then:
+        - lambda: |-
+            using namespace media_knob;
+            // Before the first battery reading below overwrites last_volts.
+            const StartKind k = start_kind();
+            const std::string cause = start_cause(k, id(last_volts));
+            ESP_LOGI("power", "Started: %s", cause.c_str());
+            if (k != StartKind::DEEP_SLEEP) id(last_shutdown).publish_state(cause);
+            Ui &u = ui();
+            // The art image is created here (no static src): the art task
+            // points it at its own PSRAM buffers (media_knob_art.h).
+            u.art = lv_image_create(id(art_holder));
+            lv_obj_add_flag(u.art, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(u.art, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_center(u.art);
+            art_init();
+            // Big redraws in bands of one draw buffer, the loop runs between
+            // them (media_knob_ui.h).
+            bands_install(lv_display_get_default());
+            u.placeholder = id(art_placeholder);
+            u.shade = id(art_shade);
+            u.title = id(lbl_title);
+            u.artist = id(lbl_artist);
+            u.source = id(lbl_source);
+            u.status = id(lbl_status);
+            u.splash = id(boot_splash);
+            u.splash_status = id(boot_status);
+            u.splash_batt = id(boot_batt);
+            u.vol_arc = id(vol_arc);
+            u.vol_bubble = id(vol_bubble);
+            u.vol_label = id(vol_label);
+            u.icon = id(lbl_icon);
+            u.picker = id(picker);
+            u.batt = id(batt_panel);
+            u.batt_pct = id(batt_pct);
+            u.batt_unit = id(batt_unit);
+            u.batt_bar = id(batt_bar);
+            u.batt_status = id(batt_status);
+            u.batt_detail = id(batt_detail);
+            u.pick_prev = id(pick_prev);
+            u.pick_cur = id(pick_cur);
+            u.pick_next = id(pick_next);
+            u.playlist = id(lbl_playlist);
+            u.battery = id(lbl_battery);
+            u.progress = id(bar_progress);
+            u.shuffle = id(lbl_shuffle);
+            u.repeat = id(lbl_repeat);
+            u.list = id(list_box);
+            u.list_title = id(list_title);
+            u.list_count = id(list_count);
+            u.list_rows[0] = id(list_row0);
+            u.list_rows[1] = id(list_row1);
+            u.list_rows[2] = id(list_row2);
+            u.list_rows[3] = id(list_row3);
+            u.list_rows[4] = id(list_row4);
+            u.title_chars = ${title_chars};
+            u.artist_chars = ${artist_chars};
+            sender().configure(${send_interval_ms}, ${settle_resend_ms},
+                               ${echo_hold_ms});
+            power_init(320, ${idle_mhz});
+            id(battery_voltage).update();  // for the boot screen at once
+            if (touch_retry_due(id(touch).is_failed())) {
+              ESP_LOGW("media_knob", "Touch controller not found, restarting once");
+              App.safe_reboot();
+            }
+            id(last_input) = millis();
+            id(ui_ready) = true;
+        - script.execute: media_changed
+        # A check-in stays dark: straight to light idle. A normal start
+        # lights the screen (the backlight starts off, see `light`).
+        - if:
+            condition:
+              lambda: return id(checkin);
+            then:
+              - lambda: |-
+                  ESP_LOGI("power", "Check-in (timer wake-up)");
+                  id(screen) = 2;
+                  id(last_input) = millis() - ${off_after_s} * 1000UL;
+              - script.execute: idle_enter
+            else:
+              - light.turn_on:
+                  id: backlight
+                  brightness: 100%
 
 globals:
+  # Last battery reading, kept in flash (saved on a 0.02 V change, written
+  # at most once a minute): after a cold start it tells the power switch
+  # from a battery that ran out ("Last Shutdown").
+  - id: last_volts
+    type: float
+    restore_value: true
+    initial_value: "NAN"
+  - id: checkin           # this boot is a timer wake-up from deep sleep
+    type: bool
+    initial_value: "false"
+  - id: last_active       # last input, screen on or music playing
+    type: uint32_t
+    initial_value: "0"
+  - id: tap_resume        # do_play_pause: device to resume on, "?" = pick
+    type: std::string
+    initial_value: '""'
+  - id: peek_until        # screen lit by a song change until (0 = no peek)
+    type: uint32_t
+    initial_value: "0"
+  - id: report_ms         # check-in: when the fresh battery reading went out
+    type: uint32_t
+    initial_value: "0"
   # Set at the end of on_boot (priority -100). Every path that touches LVGL
   # checks it: HA values and knob/touch events can arrive earlier.
   - id: ui_ready
@@ -208,6 +282,16 @@ globals:
     type: uint32_t
     initial_value: "0"
 
+# How the knob last went off: power switch, battery empty, brownout, crash
+# (published at boot, not on deep-sleep wake-ups).
+text_sensor:
+  - platform: template
+    id: last_shutdown
+    name: "Last Shutdown"
+    entity_category: diagnostic
+    icon: mdi:power-plug-off
+    update_interval: never
+
 # Wall clock for the track-progress interpolation (HA's
 # media_position_updated_at is an absolute time).
 time:
@@ -230,6 +314,7 @@ sensor:
     on_value:
       - lambda: |-
           using namespace media_knob;
+          if (volts_worth_saving(id(last_volts), x)) id(last_volts) = x;
           static BatteryAlarm alarm;
           bool was = alarm.low();
           bool low = alarm.update(x, ${battery_low_pct});
@@ -296,8 +381,15 @@ ota:
 # ------------------------------------------------------------------ logic
 script:
   - id: wake
+    # Queued: a second touch while the panel wakes waits, then finds the
+    # screen on and does nothing.
+    mode: queued
+    max_runs: 3
     then:
-      - lambda: id(last_input) = millis();
+      - lambda: |-
+          id(last_input) = millis();
+          id(checkin) = false;  // someone is using it: a normal session
+          id(peek_until) = 0;   // a touch or turn ends a song-change peek
       - if:
           condition:
             lambda: return id(screen) != 0;
@@ -306,6 +398,19 @@ script:
             - lambda: |-
                 id(screen) = 0;
                 media_knob::power_set_idle(false);
+            # The panel needs 120 ms after sleep-out before it shows.
+            - if:
+                condition:
+                  lambda: return media_knob::power().panel_asleep;
+                then:
+                  - lambda: |-
+                      static const uint8_t none = 0;
+                      auto *d = id(lcd);
+                      d->enable();
+                      d->write_cmd_addr_data(8, 0x02, 24, 0x11 << 8, &none, 0);
+                      d->disable();
+                      media_knob::power().panel_asleep = false;
+                  - delay: 120ms
             - if:
                 condition: lvgl.is_paused
                 then:
@@ -347,7 +452,24 @@ script:
             lambda: return id(screen) == 2;
           then:
             - lvgl.pause:
-            - lambda: media_knob::power_set_idle(true);
+            # Panel controller to sleep (ST77916 0x10, display RAM kept):
+            # the backlight is off, this saves the controller's own draw.
+            - lambda: |-
+                static const uint8_t none = 0;
+                auto *d = id(lcd);
+                d->enable();
+                d->write_cmd_addr_data(8, 0x02, 24, 0x10 << 8, &none, 0);
+                d->disable();
+                media_knob::power().panel_asleep = true;
+                media_knob::power_set_idle(true);
+
+  - id: go_sleep
+    mode: single
+    then:
+      - lambda: |-
+          ESP_LOGI("power", "Deep sleep: wake on the knob or in ${checkin_interval}");
+          media_knob::power_prepare_deep_sleep();
+      - deep_sleep.enter: deep
 
   - id: knob_step
     mode: queued
@@ -449,6 +571,26 @@ script:
           if (ui().picker_open) render_picker(p);
           if (!id(icon_flash).is_running())
             flash_icon(p.state == PlayState::PAUSED ? LV_SYMBOL_PAUSE : "");
+          // Song change while dimmed or dark: peek (full brightness for
+          // ${peek_ms} ms, then off)
+          static std::string last_title;
+          if (p.title != last_title) {
+            const bool first = last_title.empty();
+            last_title = p.title;
+            // Dimmed counts too: the screen dims after ${dim_after_s} s
+            // and a dim screen is easy to miss.
+            if (!first && ${peek_ms} > 0 && id(screen) != 0 &&
+                is_playing(p.state) && !p.title.empty()) {
+              ESP_LOGI("power", "New song while dim/dark: peek %d ms", ${peek_ms});
+              id(peek).execute();
+            }
+          }
+
+  - id: peek
+    mode: restart
+    then:
+      - script.execute: wake
+      - lambda: id(peek_until) = millis() + ${peek_ms};
 
   # Single tap waits ${double_tap_window} for a second tap.
   - id: tap_wait
@@ -459,18 +601,47 @@ script:
 
   - id: do_play_pause
     then:
+      # Spotify dropped the session: resume on the last device or pick one.
       - lambda: |-
           using namespace media_knob;
-          Player &p = player();
-          // Optimistic: HA readback corrects it.
-          bool pause = p.state == PlayState::PLAYING ||
-                       p.state == PlayState::BUFFERING;
-          p.state = pause ? PlayState::PAUSED : PlayState::PLAYING;
-          render_track(p);
-          id(icon_flash).execute(pause ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
-      - script.execute: haptic_confirm
-      - script.execute: src_play_pause
-      - script.execute: refresh_soon
+          const Player &p = player();
+          id(tap_resume) = "";
+          switch (tap_action(p.state, p.sources, last_source())) {
+            case TapAction::RESUME_ON: id(tap_resume) = last_source(); break;
+            case TapAction::PICK: id(tap_resume) = "?"; break;
+            default: break;
+          }
+      - if:
+          condition:
+            lambda: return id(tap_resume) == "?";
+          then:
+            - script.execute: picker_show
+          else:
+            - if:
+                condition:
+                  lambda: return !id(tap_resume).empty();
+                then:
+                  - lambda: |-
+                      ESP_LOGI("media_knob", "Session gone: resume on %s",
+                               id(tap_resume).c_str());
+                      id(icon_flash).execute(LV_SYMBOL_PLAY);
+                  - script.execute: haptic_confirm
+                  - script.execute:
+                      id: src_resume_on
+                      name: !lambda return id(tap_resume);
+                else:
+                  - lambda: |-
+                      using namespace media_knob;
+                      Player &p = player();
+                      // Optimistic: HA readback corrects it.
+                      bool pause = p.state == PlayState::PLAYING ||
+                                   p.state == PlayState::BUFFERING;
+                      p.state = pause ? PlayState::PAUSED : PlayState::PLAYING;
+                      render_track(p);
+                      id(icon_flash).execute(pause ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
+                  - script.execute: haptic_confirm
+                  - script.execute: src_play_pause
+                  - script.execute: refresh_soon
 
   # Skip: the confirm click twice, so it feels different from play/pause.
   - id: haptic_skip
@@ -548,6 +719,10 @@ script:
           close_picker();
           if (i < 0 || i >= (int) p.sources.size()) return;
           std::string name = p.sources[i];
+          if (session_gone(p.state)) {  // nothing to move: start playing there
+            id(src_resume_on).execute(name);
+            return;
+          }
           if (name == p.source) return;
           p.source = name;
           render_track(p);
@@ -694,16 +869,57 @@ interval:
           id(last_refresh_ms) = now;
           id(src_refresh).execute();
 
+  # Deep sleep decision (media_knob::should_sleep). A check-in sends a fresh
+  # battery reading once HA is connected and the player state is known.
+  - interval: 2s
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          if (!id(ui_ready)) return;
+          const uint32_t now = millis();
+          const Player &p = player();
+          const bool playing = is_playing(p.state);
+          if (playing || id(screen) != 2) id(last_active) = now;
+          if (playing) remember_source(p.source);
+          if (id(checkin) && playing) {
+            ESP_LOGI("power", "Check-in: music playing, staying up");
+            id(checkin) = false;
+          }
+          const bool connected = api::global_api_server != nullptr &&
+                                 api::global_api_server->is_connected();
+          if (id(checkin) && id(report_ms) == 0 && connected &&
+              p.state != PlayState::UNKNOWN) {
+            id(battery_voltage).update();
+            id(report_ms) = now == 0 ? 1 : now;
+          }
+          SleepIn s;
+          s.checkin = id(checkin);
+          s.screen_off = id(screen) == 2;
+          s.usb = id(battery_voltage).has_state() && on_usb(id(battery_voltage).state);
+          s.playing = playing;
+          s.reported = id(report_ms) != 0;
+          s.since_boot_ms = now;
+          s.since_report_ms = now - id(report_ms);
+          s.idle_ms = now - id(last_active);
+          if (should_sleep(s, ${sleep_after_s} * 1000UL, 3000, 60000))
+            id(go_sleep).execute();
+
   # Screen: dim, then off. Brightening happens in `wake`.
   - interval: 1s
     then:
       - lambda: |-
           using namespace media_knob;
           if (!id(ui_ready)) return;
-          splash_check(millis());
+          splash_check(millis(), id(battery_voltage).state, ${battery_low_pct});
           int lvl = (int) screen_level(millis() - id(last_input),
                                        ${dim_after_s} * 1000UL,
                                        ${off_after_s} * 1000UL);
+          // A song-change peek ends: straight to off.
+          if (id(peek_until) != 0 &&
+              (int32_t) (millis() - id(peek_until)) >= 0) {
+            id(peek_until) = 0;
+            lvl = 2;
+          }
           if (id(screen) != 2) {
             // Track progress, interpolated from HA's position + timestamp.
             const Player &p = player();
@@ -1037,7 +1253,7 @@ lvgl:
                   text_font: f_small
                   text_color: 0x9A968F
                   text_opa: ${bubble_text_opa}
-        # Source picker (long press)
+        # Source picker (long press, or swipe down from the battery panel)
         - obj:
             id: picker
             align: CENTER
@@ -1216,8 +1432,13 @@ lvgl:
                     id(batt_close).execute();
                     return;
                   }
-                  if (media_knob::browser().open || media_knob::ui().picker_open)
+                  // Back down from the device picker
+                  if (media_knob::ui().picker_open) {
+                    id(picker_timer).stop();
+                    media_knob::close_picker();
                     return;
+                  }
+                  if (media_knob::browser().open) return;
                   id(list_open).execute();
             on_swipe_down:
               - lambda: |-
@@ -1226,11 +1447,13 @@ lvgl:
                   if (!id(ui_ready) || millis() < id(swallow_until)) return;
                   id(tap_wait).stop();
                   using namespace media_knob;
+                  // Screens above now-playing: battery, then the device
+                  // picker on a second swipe down.
                   if (ui().batt_open) {
                     id(batt_close).execute();
+                    id(picker_show).execute();
                   } else if (ui().picker_open) {
-                    id(picker_timer).stop();
-                    close_picker();
+                    // Already at the top
                   } else if (browser().open) {
                     id(list_close).execute();
                   } else {
@@ -1275,6 +1498,12 @@ lvgl:
             clickable: false
             hidden: true
             widgets:
+              - label:
+                  align: CENTER
+                  y: -140
+                  text: "Swipe down: play on"
+                  text_font: f_small
+                  text_color: 0x6E6C75
               - label:
                   align: CENTER
                   y: -96
@@ -1355,6 +1584,13 @@ lvgl:
             pad_all: 0
             scrollable: false
             widgets:
+              - label:
+                  id: boot_batt
+                  align: CENTER
+                  y: -156
+                  text: ""
+                  text_font: f_small
+                  text_color: 0x9A968F
               - image:
                   align: CENTER
                   y: -40

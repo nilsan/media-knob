@@ -30,7 +30,7 @@ struct Ui {
   lv_obj_t *title{nullptr}, *artist{nullptr}, *source{nullptr}, *status{nullptr};
   lv_obj_t *vol_arc{nullptr}, *vol_bubble{nullptr}, *vol_label{nullptr};
   lv_obj_t *icon{nullptr};
-  lv_obj_t *splash{nullptr}, *splash_status{nullptr};  // boot screen
+  lv_obj_t *splash{nullptr}, *splash_status{nullptr}, *splash_batt{nullptr};  // boot screen
   lv_obj_t *picker{nullptr}, *pick_prev{nullptr}, *pick_cur{nullptr}, *pick_next{nullptr};
   lv_obj_t *playlist{nullptr}, *battery{nullptr}, *progress{nullptr};
   lv_obj_t *shuffle{nullptr}, *repeat{nullptr};
@@ -103,9 +103,16 @@ inline void show_art(const void *dsc) {
 
 // Title, artist, active device, idle text and the shade over the art.
 // Boot screen still up after `ms` since boot: say what is wrong.
-inline void splash_check(uint32_t ms) {
+// Also shows the battery level (the boot screen has no swipes, and a knob
+// waking from deep sleep spends a few seconds here).
+inline void splash_check(uint32_t ms, float volts, int low_pct) {
   Ui &u = ui();
   if (u.splash_status != nullptr && ms > 30000) set_text(u.splash_status, "Can't reach Home Assistant");
+  if (u.splash_batt != nullptr) {
+    const BatteryView v = battery_view(volts, low_pct);
+    set_text(u.splash_batt, splash_battery_line(v));
+    set_text_color(u.splash_batt, v.low ? COL_LOW : v.mid ? COL_MID : 0x9A968F);
+  }
 }
 
 inline void render_track(const Player &p) {
@@ -131,6 +138,7 @@ inline void render_track(const Player &p) {
     lv_obj_delete(u.splash);
     u.splash = nullptr;
     u.splash_status = nullptr;
+    u.splash_batt = nullptr;
   }
   const char *status = "";
   if (!media) status = p.state == PlayState::UNKNOWN ? "No connection" : "Nothing playing";

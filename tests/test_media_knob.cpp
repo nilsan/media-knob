@@ -393,6 +393,29 @@ static void test_battery_view() {
   CHECK(v.low && !v.mid && v.pct < 20 && v.status == "Battery low");
 }
 
+static void test_splash_battery() {
+  CHECK(splash_battery_line(battery_view(NAN, 20)).empty());
+  CHECK(splash_battery_line(battery_view(4.42f, 20)) == "On USB power");
+  BatteryView v = battery_view(3.86f, 20);
+  CHECK(splash_battery_line(v) == "Battery " + std::to_string(v.pct) + " %");
+  CHECK(v.pct > 0 && v.pct < 100);
+}
+
+static void test_start_cause() {
+  CHECK(start_cause(StartKind::POWER_ON, NAN) == "Power on");
+  CHECK(start_cause(StartKind::POWER_ON, 3.82f).rfind("Power switch at 3.82 V", 0) == 0);
+  CHECK(start_cause(StartKind::POWER_ON, 3.30f).rfind("Battery empty at 3.30 V", 0) == 0);
+  CHECK(start_cause(StartKind::POWER_ON, 4.40f) == "Power switch (was on USB)");
+  CHECK(start_cause(StartKind::BROWNOUT, 3.78f).rfind("Brownout at 3.78 V", 0) == 0);
+  CHECK(start_cause(StartKind::CRASH, 4.40f) == "Crash (was on USB)");
+  CHECK(start_cause(StartKind::SOFTWARE, 3.9f) == "Restart (update or software)");
+  CHECK(start_cause(StartKind::DEEP_SLEEP, 3.9f) == "Deep sleep wake-up");
+  CHECK(volts_worth_saving(NAN, 3.80f));
+  CHECK(!volts_worth_saving(3.80f, 3.81f));
+  CHECK(volts_worth_saving(3.80f, 3.78f));
+  CHECK(!volts_worth_saving(3.80f, NAN));
+}
+
 static void test_time() {
   int64_t t = 0;
   CHECK(parse_ha_time("1970-01-01 00:00:00+00:00", &t) && t == 0);
@@ -693,7 +716,70 @@ static void test_bands() {
   CHECK(np == 0 && passes == 4 && drawn == 360 * 360);
 }
 
+static void test_should_sleep() {
+  const uint32_t AFTER = 900000, HOLD = 3000, TIMEOUT = 60000;
+  SleepIn s;
+  s.screen_off = true;
+  s.idle_ms = AFTER;
+  CHECK(should_sleep(s, AFTER, HOLD, TIMEOUT));
+  s.idle_ms = AFTER - 1;
+  CHECK(!should_sleep(s, AFTER, HOLD, TIMEOUT));
+  s.idle_ms = AFTER;
+  // Never on USB, while playing or with the screen on
+  s.usb = true;
+  CHECK(!should_sleep(s, AFTER, HOLD, TIMEOUT));
+  s.usb = false;
+  s.playing = true;
+  CHECK(!should_sleep(s, AFTER, HOLD, TIMEOUT));
+  s.playing = false;
+  s.screen_off = false;
+  CHECK(!should_sleep(s, AFTER, HOLD, TIMEOUT));
+  s.screen_off = true;
+  // Check-in: wait for the report plus hold, idle time does not matter
+  SleepIn c;
+  c.checkin = true;
+  c.screen_off = true;
+  c.since_boot_ms = 8000;
+  CHECK(!should_sleep(c, AFTER, HOLD, TIMEOUT));
+  c.reported = true;
+  c.since_report_ms = 1000;
+  CHECK(!should_sleep(c, AFTER, HOLD, TIMEOUT));
+  c.since_report_ms = HOLD;
+  CHECK(should_sleep(c, AFTER, HOLD, TIMEOUT));
+  c.playing = true;
+  CHECK(!should_sleep(c, AFTER, HOLD, TIMEOUT));
+  // HA unreachable: give up after the timeout
+  SleepIn t;
+  t.checkin = true;
+  t.screen_off = true;
+  t.since_boot_ms = TIMEOUT - 1;
+  CHECK(!should_sleep(t, AFTER, HOLD, TIMEOUT));
+  t.since_boot_ms = TIMEOUT;
+  CHECK(should_sleep(t, AFTER, HOLD, TIMEOUT));
+  t.usb = true;
+  CHECK(!should_sleep(t, AFTER, HOLD, TIMEOUT));
+  CHECK(is_playing(PlayState::PLAYING) && is_playing(PlayState::BUFFERING));
+  CHECK(!is_playing(PlayState::PAUSED) && !is_playing(PlayState::UNKNOWN));
+}
+
+static void test_tap_action() {
+  const std::vector<std::string> src = {"Living room", "Phone"};
+  CHECK(tap_action(PlayState::PLAYING, src, "Phone") == TapAction::TOGGLE);
+  CHECK(tap_action(PlayState::PAUSED, src, "Phone") == TapAction::TOGGLE);
+  CHECK(tap_action(PlayState::IDLE, src, "Phone") == TapAction::RESUME_ON);
+  CHECK(tap_action(PlayState::OFF, src, "Phone") == TapAction::RESUME_ON);
+  // Last device gone, or none known: pick one
+  CHECK(tap_action(PlayState::IDLE, src, "Kitchen") == TapAction::PICK);
+  CHECK(tap_action(PlayState::IDLE, src, "") == TapAction::PICK);
+  // Nothing to pick from: try plain play/pause
+  CHECK(tap_action(PlayState::IDLE, {}, "Phone") == TapAction::TOGGLE);
+  CHECK(tap_action(PlayState::UNKNOWN, src, "Phone") == TapAction::TOGGLE);
+}
+
 int main() {
+  test_should_sleep();
+  test_tap_action();
+  test_start_cause();
   test_volume_step();
   test_volume_conv();
   test_sender();
@@ -709,6 +795,7 @@ int main() {
   test_screen();
   test_battery();
   test_battery_view();
+  test_splash_battery();
   test_time();
   test_progress();
   test_modes();

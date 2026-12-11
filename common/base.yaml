@@ -81,3 +81,27 @@ interval:
             ESP_LOGW("loop_watch", "main loop blocked %u ms",
                      (unsigned) (now - last));
           last = now;
+
+# Why the chip last started: tells a brownout (battery sagging under load)
+# from a crash, a watchdog or a deep-sleep wake-up.
+text_sensor:
+  - platform: template
+    id: reset_reason
+    name: "Reset Reason"
+    entity_category: diagnostic
+    icon: mdi:restart-alert
+    update_interval: 1h
+    lambda: |-
+      switch (esp_reset_reason()) {
+        case ESP_RST_POWERON: return {"Power on"};
+        case ESP_RST_EXT: return {"Reset pin"};
+        case ESP_RST_SW: return {"Software restart"};
+        case ESP_RST_PANIC: return {"Crash"};
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT: return {"Watchdog"};
+        case ESP_RST_DEEPSLEEP: return {"Deep sleep wake-up"};
+        case ESP_RST_BROWNOUT: return {"Brownout"};
+        case ESP_RST_USB: return {"USB"};
+        default: return {"Other (" + std::to_string((int) esp_reset_reason()) + ")"};
+      }

@@ -73,8 +73,8 @@ The device exposes nothing new to HA beyond the shared board entities.
 | Double tap | Next track. Double click (`haptic_skip`: the confirm click twice, 80 ms apart), so skips feel different from play/pause. |
 | Swipe left / right | Next / previous track. Double click. |
 | Swipe up | Playlist list (see below). |
-| Swipe down | Battery panel (see Battery). Closes on any touch, swipe or knob turn (the turn changes nothing else) or after `batt_timeout` (8 s). Swipe down also closes the list or picker when one is open. |
-| Long press | Source picker: the knob scrolls the Spotify Connect devices, a tap selects one (confirm click), and a long press or `picker_timeout` (8 s) closes the picker. The active device is shown in green. With no device list, the long press gives a limit bump. |
+| Swipe down | Battery panel (see Battery). Closes on a tap, swipe up or knob turn (the turn changes nothing else) or after `batt_timeout` (8 s). A second swipe down goes on to the source picker, the screen above the battery panel. Swipe down also closes the playlist list. |
+| Long press, or swipe down twice | Source picker: swipe up goes back to now-playing; the knob scrolls the Spotify Connect devices, a tap selects one (confirm click), and a long press or `picker_timeout` (8 s) closes the picker. The active device is shown in green. With no device list, the long press gives a limit bump. |
 | Idle | The screen dims after `dim_after_s` (60 s) and turns off after `off_after_s` (300 s). The first touch or detent only wakes the screen. |
 
 **Cover frames.** Some covers have a thin light frame baked in, sometimes
@@ -177,16 +177,85 @@ Measured with `CONFIG_PM_PROFILING`: in light idle the CPU sits at 53 MHz,
 not 40, because the encoder's PCNT unit holds the APB clock at its maximum;
 it runs at 320 MHz only while a task has work (about 6–9 % of the time).
 
-Planned next (see the todo): deep sleep after a longer time with nothing
-playing, woken by the knob (encoder pins 6/7 are deep-sleep wake pins; the
-touch interrupt on pin 8 is not) or by a timer to check in with HA.
+The panel controller sleeps too (ST77916 command 0x10, display RAM kept);
+`wake` sends sleep-out (0x11) and waits the panel's 120 ms before the
+backlight comes on. The commands go straight to the QSPI device, since
+mipi_spi's own `write_command_` is protected.
+
+**Song-change peek.** When the title changes while the screen is dimmed or
+dark and music plays, the screen lights fully for `peek_ms` (10 s) and then
+goes off. Dimmed counts too: otherwise nothing happened for the 4 minutes
+between dim and off. A
+touch or turn during the peek turns it into a normal wake.
+
+### Power (deep sleep and check-ins)
+
+After `sleep_after_s` (15 min) with the screen off, nothing playing
+(paused counts as not playing) and no USB power, the knob goes into deep
+sleep (`go_sleep`, rule in `media_knob::should_sleep`). It wakes on:
+
+- **The knob**: the encoder lines (GPIO6/7, LP pins) idle high through the
+  board's 10 kΩ pull-ups and pulse low per detent, so ext1 `ANY_LOW` on
+  both catches a turn. A normal start (boot screen, then the player). The
+  touch interrupt (GPIO8) is not an LP pin, so touch cannot wake it.
+- **The timer**, every `checkin_interval` (15 min): a quiet **check-in**.
+  The backlight stays off and the knob goes straight to light idle. Once
+  HA is connected and the player state is known, it takes a fresh battery
+  reading, gives HA 3 s to receive it, and sleeps again, about 10 s in
+  all. If music is playing it stays up (dark, in light idle) like a normal
+  session. If HA cannot be reached it gives up after 60 s.
+
+The backlight starts off at every boot (`restore_mode: ALWAYS_OFF`) and a
+normal start turns it on in `on_boot`; GPIO5 is held low through deep
+sleep and released early at boot. HA keeps the entities' last values
+while the knob sleeps, since the firmware declares deep sleep. OTA only
+works while the knob is awake: turn it first.
+
+ESPHome 2026.10.2's `deep_sleep` does not build for the S31, so
+`components/deep_sleep` is a patched copy, and its `esp32_ext1_wakeup`
+option does not accept `ANY_LOW` on the S31, so the knob wake-up is set
+with ESP-IDF directly (`media_knob_power.h`).
+
+### How it last went off (Last Shutdown)
+
+A power-switch cut, an empty battery and a brownout all look the same from
+outside: the device just disappears. At boot `start_kind()`
+(`media_knob_power.h`) maps `esp_reset_reason()`, and `start_cause()`
+(`media_knob_logic.h`, tested) turns it into text with the last battery
+voltage. That voltage is the `last_volts` global, kept in flash and saved on
+every 0.02 V change, at most once a minute through ESPHome's preferences. A
+power-on reset after a reading below 3.45 V is "Battery empty", otherwise
+"Power switch". Brownout, crash and watchdog resets keep their own names. The
+result is published to the **Last Shutdown** entity. Deep-sleep wake-ups
+don't publish, so HA keeps the last real shutdown. `common/base.yaml` also
+exposes the raw **Reset Reason**.
+
+### Touch controller probe
+
+The CST816D is set to `skip_probe: true`. The driver reads the chip ID only
+30 ms after its reset pulse, and the chip sometimes isn't ready that soon. It
+then gave "Unknown chip ID", and touch stayed dead until a restart, even after
+one restart in some cases. Without the probe, touch works as soon as the chip
+has booted.
+
+### Resuming after Spotify dropped the session
+
+About 10 minutes after a pause Spotify ends the session (HA state
+`idle`); play/pause then does nothing because no device is active. A tap
+then resumes on the device last played on (`select_source`, then
+`media_play` 1.5 s later), kept in RTC memory so it survives deep sleep.
+If that device is not in the source list any more, the tap opens the
+device picker, and choosing a device there starts playback.
 
 ### Boot screen
 
 Until the first player state arrives from Home Assistant, a boot screen
 covers everything: a record (`boot_record.png`), "Media Knob",
 "Connecting to Home Assistant" and a small spinner. After 30 s without
-contact the text changes to "Can't reach Home Assistant".
+contact the text changes to "Can't reach Home Assistant". The top edge
+shows the battery ("Battery 58 %", amber/red when getting low, or "On USB
+power"); `on_boot` asks the ADC for a reading at once so it is there while
+a knob woken from deep sleep reconnects.
 
 Paused or idle players darken the art. With no player, the screen shows
 "Nothing playing", or "No connection" when the state is unknown after

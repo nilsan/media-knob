@@ -17,10 +17,17 @@ on whichever device is playing: computer, phone, TV box or speaker.
   right = previous (two clicks, so you can tell them apart by feel).
 - Swipe up = your playlists (including Liked Songs): scroll with the knob,
   tap to play.
-- Long press = choose the Spotify Connect device to play on.
+- Swipe down = battery level; swipe down again = choose the Spotify Connect
+  device to play on (long press goes there directly).
+- The boot screen shows the battery level too.
 - The screen dims after 1 min and turns off after 5 min. With the screen off
   the knob idles at a low CPU clock to save battery; any touch or turn wakes
-  it instantly.
+  it instantly. A new song lights the screen for 10 s (when dimmed or off).
+- After 15 min with nothing playing (on battery) it goes into deep sleep:
+  turn the knob to wake it (touch can't). Every 15 min it wakes briefly,
+  dark, to report the battery to Home Assistant and see if music plays.
+- Spotify ends the session ~10 min after a pause. A tap then resumes on the
+  device you last played on, or lets you pick one.
 
 Everything goes through Home Assistant's Spotify integration. The knob
 never talks to Spotify itself, so it needs no Spotify credentials and it
@@ -159,8 +166,8 @@ of them in your local file.
 
 ### 3. Build and flash
 
-Needs ESPHome 2026.10 or newer (the ESP32-S31 needs ESP-IDF 6.1, which
-ESPHome downloads on the first build).
+Needs ESPHome 2026.10 or newer (tested with 2026.11.3; the ESP32-S31 needs
+ESP-IDF 6.1, which ESPHome downloads on the first build).
 
 ```sh
 esphome run media-knob.local.yaml                  # first time: over USB
@@ -187,12 +194,16 @@ Two things to know:
 | Double tap, swipe left | Next track (double click) |
 | Swipe right | Previous track (double click) |
 | Swipe up | Playlists: turn to scroll, tap to play, swipe down or wait 10 s to go back |
-| Swipe down | Battery: level, bar (green, amber below 40 %, red below 20 %), USB or battery power and voltage. Any touch or turn, or 8 s, goes back |
-| Long press | Spotify device picker: turn to choose, tap to switch |
+| Swipe down | Battery: level, bar (green, amber below 40 %, red below 20 %), USB or battery power and voltage. Tap, turn, swipe up or 8 s goes back |
+| Swipe down twice, or long press | Spotify device picker: turn to choose, tap to switch, swipe up to go back |
 | Any touch or turn while dark | Only wakes the screen |
 
 A small red battery icon appears at the top when the battery is below 20 %.
-Home Assistant also gets **Battery** (%) and **USB Power** entities.
+Home Assistant also gets **Battery** (%) and **USB Power** entities, plus two
+diagnostics: **Reset Reason** and **Last Shutdown**. Last Shutdown says how
+the knob last went off: the power switch, an empty battery, a brownout or a
+crash, with the battery voltage just before. The knob saves that voltage to
+flash on every 0.02 V change, at most once a minute.
 
 ## Repository
 
@@ -203,7 +214,7 @@ Home Assistant also gets **Battery** (%) and **USB Power** entities.
 | `media_knob_logic.h` | pure logic, tested on the computer (volume, art crop/scale, playlist parsing, …) |
 | `media_knob_ui.h`, `media_knob_art.h` | screen code and the album-art task |
 | `common/` | board support: chip, Wi-Fi/API/OTA, display, touch, knob, haptics |
-| `components/` | `drv2605` haptics, `knob_pcnt` encoder, `media_knob_art` build deps, and `i2s_audio` (ESPHome's, with the ESP32-S31 added) |
+| `components/` | `drv2605` haptics, `knob_pcnt` encoder, `media_knob_art` build deps, and `i2s_audio` and `deep_sleep` (ESPHome's, patched for the ESP32-S31) |
 | `tests/` | host tests: `sh tests/run.sh` (needs `g++`) |
 | `docs/` | [design and internals](docs/design.md), [hardware](docs/hardware.md), [threading](docs/threading.md) |
 
@@ -226,7 +237,8 @@ assistant, working from my ideas, testing and feedback on the real device.
 
 ## License
 
-[MPL-2.0](LICENSE), except `components/i2s_audio/`, a modified copy of
-ESPHome's component, which keeps [ESPHome's license](components/i2s_audio/LICENSE)
+[MPL-2.0](LICENSE), except `components/i2s_audio/` and
+`components/deep_sleep/`, modified copies of ESPHome's components, which keep
+[ESPHome's license](components/i2s_audio/LICENSE)
 (C++ GPL-3.0, Python MIT). ESPHome itself is GPL-3.0 for its C++ code, so
 compiled firmware falls under the GPL-3.0.
