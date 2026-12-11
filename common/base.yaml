@@ -72,7 +72,8 @@ safe_mode:
 # belongs in a task on core 0 (see docs/threading.md). This logs every gap
 # over ${loop_watch_ms} ms as a warning, so regressions show up in the log.
 interval:
-  - interval: 1ms
+  - id: loop_watch
+    interval: 1ms
     then:
       - lambda: |-
           static uint32_t last = 0;

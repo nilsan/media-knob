@@ -42,10 +42,27 @@ zigbee:
 
 substitutions:
   zigbee_poll: 3s
+  # "Sleep" (after sleep_after_s dark and quiet) is standby, not deep sleep.
+  sleep_script: standby_enter
+
+# Standby: the chip light-sleeps by itself whenever all tasks are idle
+# (tickless idle); the callbacks count the sleeps for the Standby sensor.
+esp32:
+  framework:
+    sdkconfig_options:
+      CONFIG_FREERTOS_USE_TICKLESS_IDLE: y
+      CONFIG_PM_LIGHT_SLEEP_CALLBACKS: y
+      # Spike: lock statistics for the Standby report.
+      CONFIG_PM_PROFILING: y
 
 # Zigbee refuses a Wi-Fi access point (and the captive portal needs one).
+# Standby turns Wi-Fi off on purpose: no restart for a missing connection.
 wifi:
   ap: !remove
+  reboot_timeout: 0s
+
+api:
+  reboot_timeout: 0s
 
 captive_portal: !remove
 
@@ -75,6 +92,99 @@ switch:
           level: INFO
           tag: zigbee
           format: "Wake from Zigbee"
+      - script.execute:
+          id: standby_exit
+          why: Zigbee
       - script.execute: wake
       - delay: 1s
       - switch.turn_off: zb_wake
+
+# How the last standby went: length, light sleeps, share of time asleep.
+text_sensor:
+  - platform: template
+    id: standby_text
+    name: "Standby"
+    icon: mdi:sleep
+    entity_category: diagnostic
+    update_interval: never
+
+script:
+  # Wi-Fi off and light sleep allowed; Zigbee stays joined, so HA can still
+  # wake the knob (Wake switch) and the knob still reports its battery.
+  # Not in the first 2 min: the firmware must be marked good first, so a
+  # crash here restarts this build (with its RTC mark) instead of rolling
+  # back.
+  - id: standby_enter
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return !media_knob::power().standby && id(screen) == 2 && millis() > 120000;
+          then:
+            - lambda: |-
+                media_knob::standby_mark(media_knob::STAGE_ENTERING);
+                const bool ret = media_knob::zigbee_retention_ok();
+                ESP_LOGI("power", "Standby: Wi-Fi off, light sleep, Zigbee stays joined (radio retention %s)",
+                         ret ? "ok" : "MISSING");
+                id(standby_text).publish_state(ret ? "entering (radio retention ok)"
+                                                   : "entering (radio retention MISSING)");
+            - delay: 500ms
+            - wifi.disable:
+            - delay: 2s
+            - lambda: |-
+                media_knob::standby_mark(media_knob::STAGE_WIFI_OFF);
+                // The 1 ms loop watchdog and the 50 ms UI tick would wake
+                // the CPU every tick: no light sleep while they run.
+                id(loop_watch).stop_poller();
+                id(ui_tick).stop_poller();
+                id(knob).suspend();
+                media_knob::standby_set(true, 320, ${idle_mhz});
+                media_knob::standby_mark(media_knob::STAGE_SLEEPING);
+
+  - id: standby_exit
+    mode: single
+    parameters:
+      why: string
+    then:
+      - if:
+          condition:
+            lambda: return media_knob::power().standby;
+          then:
+            - lambda: |-
+                media_knob::standby_mark(media_knob::STAGE_LEAVING);
+                media_knob::pm_locks_capture();
+                media_knob::standby_set(false, 320, ${idle_mhz});
+                id(knob).resume();
+                id(loop_watch).start_poller();
+                id(ui_tick).start_poller();
+                id(standby_text).publish_state(media_knob::standby_report(why.c_str()));
+            - wifi.enable:
+            - lambda: media_knob::standby_mark(media_knob::STAGE_NONE);
+            # Spike: the lock table, once the HA log connection is back.
+            - delay: 30s
+            - lambda: media_knob::pm_locks_log();
+
+interval:
+  # A knob turn in standby (ext1 wake-up), and once after boot: did the
+  # previous boot end inside standby?
+  - interval: 250ms
+    then:
+      - lambda: |-
+          static bool told = false;
+          if (!told && millis() > 30000) {
+            told = true;
+            const std::string m = media_knob::standby_mark_at_boot();
+            if (!m.empty()) {
+              ESP_LOGW("power", "%s", m.c_str());
+              id(standby_text).publish_state(m);
+            }
+          }
+      - if:
+          condition:
+            lambda: return media_knob::power().standby && media_knob::knob_woke();
+          then:
+            - script.execute:
+                id: standby_exit
+                why: knob
+            - script.execute: wake

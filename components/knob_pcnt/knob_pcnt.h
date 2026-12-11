@@ -23,6 +23,11 @@ class KnobPcnt : public sensor::Sensor, public Component {
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
 
+  // Release the units' power-management (APB) lock so the chip can light
+  // sleep, and take it again. The counters keep their values.
+  void suspend();
+  void resume();
+
   void add_on_clockwise_callback(std::function<void()> &&cb) { this->cw_cb_.add(std::move(cb)); }
   void add_on_anticlockwise_callback(std::function<void()> &&cb) { this->ccw_cb_.add(std::move(cb)); }
 

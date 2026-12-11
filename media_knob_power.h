@@ -17,7 +17,12 @@
 #include "esp_pm.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
+#include "driver/rtc_io.h"
+#include "esp_private/sleep_retention.h"
+#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -30,6 +35,7 @@ struct Power {
   bool ok{false};    // power management configured
   bool idle{false};  // in light idle (lock released)
   bool panel_asleep{false};  // ST77916 in sleep mode (0x10)
+  bool standby{false};  // Wi-Fi off, automatic light sleep (Zigbee build)
 };
 
 inline Power &power() {
@@ -71,6 +77,153 @@ inline bool power_set_idle(bool idle) {
   return true;
 }
 
+// Knob lines (RTC pins): wake-up from deep sleep and from standby.
+constexpr uint64_t KNOB_WAKE_MASK = (1ULL << 6) | (1ULL << 7);
+
+// ---- standby (Zigbee build, docs/zigbee-design.md section 7): Wi-Fi is
+// off and the chip light-sleeps whenever every task is idle, waking for the
+// Zigbee polls and the ESPHome loop. A knob turn wakes it through ext1 on
+// the knob lines (RTC pins, idle high, a low pulse per detent); the PCNT
+// misses that detent, so the light-sleep exit callback looks at the wake
+// cause. Touch (GPIO8, not an RTC pin) cannot wake it.
+// Needs CONFIG_FREERTOS_USE_TICKLESS_IDLE and CONFIG_PM_LIGHT_SLEEP_CALLBACKS.
+//
+// Spike instrumentation: each step leaves a mark in RTC memory, so a crash
+// in standby can be told on the next boot (no serial port needed).
+
+static volatile uint32_t g_sleep_count = 0;  // light sleeps in this standby
+static volatile int64_t g_slept_us = 0;      // time spent in them
+static volatile bool g_knob_woke = false;    // ext1 ended a light sleep
+static uint32_t g_standby_since_ms = 0;
+
+constexpr uint32_t STANDBY_MAGIC = 0x53544231;  // "STB1"
+static RTC_NOINIT_ATTR uint32_t rtc_standby_magic;
+static RTC_NOINIT_ATTR uint32_t rtc_standby_stage;
+
+enum StandbyStage : uint32_t {
+  STAGE_NONE = 0,
+  STAGE_ENTERING = 1,  // before Wi-Fi off
+  STAGE_WIFI_OFF = 2,  // Wi-Fi off, before light sleep on
+  STAGE_SLEEPING = 3,  // light sleep allowed
+  STAGE_LEAVING = 4,   // light sleep off, before Wi-Fi on
+};
+
+inline void standby_mark(uint32_t stage) {
+  rtc_standby_magic = STANDBY_MAGIC;
+  rtc_standby_stage = stage;
+}
+
+// Where the previous boot was in standby when it ended ("" if not in it).
+inline std::string standby_mark_at_boot() {
+  static const char *const names[] = {"", "entering", "Wi-Fi off", "light sleep", "leaving"};
+  if (rtc_standby_magic != STANDBY_MAGIC || rtc_standby_stage == STAGE_NONE || rtc_standby_stage > 4) return "";
+  std::string r = std::string("previous boot ended in standby: ") + names[rtc_standby_stage];
+  standby_mark(STAGE_NONE);
+  return r;
+}
+
+inline volatile bool &knob_woke() { return g_knob_woke; }
+
+#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+static esp_err_t IRAM_ATTR on_light_sleep_exit(int64_t slept_us, void *) {
+  g_sleep_count = g_sleep_count + 1;
+  g_slept_us = g_slept_us + slept_us;
+  if (esp_sleep_get_wakeup_causes() & BIT(ESP_SLEEP_WAKEUP_EXT1)) g_knob_woke = true;
+  return ESP_OK;
+}
+#endif
+
+// Is the 802.15.4 MAC's sleep retention in place (radio state kept)?
+inline bool zigbee_retention_ok() {
+  return sleep_retention_is_module_created(SLEEP_RETENTION_MODULE_802154_MAC) &&
+         sleep_retention_is_module_attached(SLEEP_RETENTION_MODULE_802154_MAC);
+}
+
+// Turn light sleep on or off. Light idle (power_set_idle(true)) should
+// already hold, so no CPU_FREQ_MAX lock keeps the chip awake.
+inline void standby_set(bool on, int max_mhz, int min_mhz) {
+  Power &p = power();
+  if (on == p.standby || !p.ok) return;
+  p.standby = on;
+  if (on) {
+    g_knob_woke = false;
+    g_sleep_count = 0;
+    g_slept_us = 0;
+    g_standby_since_ms = esphome::millis();
+    esp_sleep_enable_ext1_wakeup_io(KNOB_WAKE_MASK, ESP_EXT1_WAKEUP_ANY_LOW);
+#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
+    static bool cbs = false;
+    if (!cbs) {
+      esp_pm_sleep_cbs_register_config_t c = {};
+      c.exit_cb = on_light_sleep_exit;
+      const esp_err_t r = esp_pm_light_sleep_register_cbs(&c);
+      cbs = r == ESP_OK;
+      if (!cbs) ESP_LOGW(POWER_TAG, "Light sleep callbacks: %s", esp_err_to_name(r));
+    }
+#endif
+  }
+  esp_pm_config_t cfg = {};
+  cfg.max_freq_mhz = max_mhz;
+  cfg.min_freq_mhz = min_mhz;
+  cfg.light_sleep_enable = on;
+  esp_err_t e = esp_pm_configure(&cfg);
+  if (e != ESP_OK) ESP_LOGW(POWER_TAG, "Light sleep %s failed: %s", on ? "on" : "off", esp_err_to_name(e));
+  if (!on) {
+    esp_sleep_disable_ext1_wakeup_io(KNOB_WAKE_MASK);
+    // ext1 moved the knob lines to the RTC mux: back to the GPIO matrix
+    // (PCNT).
+    rtc_gpio_deinit(GPIO_NUM_6);
+    rtc_gpio_deinit(GPIO_NUM_7);
+  }
+}
+
+// Spike: the power-management lock table (CONFIG_PM_PROFILING), captured at
+// the end of standby and logged once Wi-Fi is back.
+inline std::string &pm_locks_text() {
+  static std::string t;
+  return t;
+}
+
+#if CONFIG_PM_PROFILING
+extern "C" FILE *open_memstream(char **, size_t *);  // newlib, hidden by strict C++
+#endif
+
+inline void pm_locks_capture() {
+#if CONFIG_PM_PROFILING
+  char *buf = nullptr;
+  size_t len = 0;
+  FILE *f = open_memstream(&buf, &len);
+  if (f == nullptr) return;
+  esp_pm_dump_locks(f);
+  fclose(f);
+  pm_locks_text().assign(buf, len);
+  free(buf);
+#endif
+}
+
+inline void pm_locks_log() {
+  const std::string &t = pm_locks_text();
+  size_t start = 0;
+  while (start < t.size()) {
+    size_t end = t.find('\n', start);
+    if (end == std::string::npos) end = t.size();
+    if (end > start) ESP_LOGI(POWER_TAG, "pm: %s", t.substr(start, end - start).c_str());
+    start = end + 1;
+  }
+}
+
+// How much of the standby went to light sleep, for a log line and the
+// "Standby" text sensor (HA gets it once Wi-Fi is back).
+inline std::string standby_report(const char *why) {
+  const uint32_t total_ms = esphome::millis() - g_standby_since_ms;
+  const uint32_t slept_ms = (uint32_t) (g_slept_us / 1000);
+  char buf[128];
+  snprintf(buf, sizeof buf, "%s after %u s: %u sleeps, %u %% asleep", why, (unsigned) (total_ms / 1000),
+           (unsigned) g_sleep_count, (unsigned) (total_ms ? (uint64_t) slept_ms * 100 / total_ms : 0));
+  ESP_LOGI(POWER_TAG, "Standby ended, %s", buf);
+  return buf;
+}
+
 // ---- last Spotify device, kept in RTC memory through deep sleep (lost on
 // power-off), for resuming after Spotify dropped the session.
 static RTC_DATA_ATTR char rtc_last_source[64];
@@ -102,7 +255,6 @@ inline bool touch_retry_due(bool touch_failed) {
 // Pins: backlight PWM (held low while asleep) and the knob lines, which
 // idle high through the board's 10k pull-ups and pulse low per detent.
 constexpr gpio_num_t BACKLIGHT_PIN = GPIO_NUM_5;
-constexpr uint64_t KNOB_WAKE_MASK = (1ULL << 6) | (1ULL << 7);
 
 // True when this boot is a timer wake-up (a quiet check-in).
 inline bool woke_by_timer() { return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER; }

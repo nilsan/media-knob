@@ -61,6 +61,20 @@ void KnobPcnt::loop() {
   for (int i = after; i < before; i++) this->ccw_cb_.call();
 }
 
+void KnobPcnt::suspend() {
+  // No counter reads while suspended: get_count takes the PCNT spinlock,
+  // which timed out in light sleep (crash in loop()).
+  this->disable_loop();
+  if (this->up_) pcnt_unit_disable(this->up_);
+  if (this->down_) pcnt_unit_disable(this->down_);
+}
+
+void KnobPcnt::resume() {
+  if (this->up_) pcnt_unit_enable(this->up_);
+  if (this->down_) pcnt_unit_enable(this->down_);
+  this->enable_loop();
+}
+
 void KnobPcnt::dump_config() {
   LOG_SENSOR("", "Knob (PCNT)", this);
   ESP_LOGCONFIG(TAG, "  Up pin: GPIO%d, down pin: GPIO%d, glitch filter: %u ns",

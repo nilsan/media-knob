@@ -3,9 +3,26 @@
 Status (branch `zigbee`): spike B works. The knob joins Zigbee2MQTT as a
 sleepy end device next to Wi-Fi (common/zigbee.yaml); z2m/media-knob.mjs
 names its entities; HA wakes it through the Wake switch within about a
-second. Not done: CPU light-sleep standby with Wi-Fi off. The 802.15.4 driver
-logs "sleep retention attach error" at boot on the S31, which needs a look
-before that. The rest of this document is the original research.
+second.
+
+Spike A (standby, 2026-12-11): after sleep_after_s dark and quiet, the
+Zigbee build turns Wi-Fi off and allows automatic light sleep
+(`standby_enter` in common/zigbee.yaml, `standby_set` in
+media_knob_power.h). Findings:
+- The boot error "ieee802154 sleep retention attach error" only means
+  tickless idle was off; with `CONFIG_FREERTOS_USE_TICKLESS_IDLE` the radio
+  retention attaches.
+- No light sleep happened until the 1 ms loop watchdog and the 50 ms UI
+  interval were paused in standby (they woke a core every tick), and the
+  encoder's PCNT units released their APB lock.
+- Reading the PCNT counters during light sleep hung core 1 on the PCNT
+  spinlock (interrupt watchdog); the encoder loop is now stopped in standby.
+  With that, standby ran 25+ minutes without a crash.
+- Zigbee Wake ends standby; Wi-Fi is back after about 12 s.
+- Not yet verified: knob wake-up (ext1 on GPIO6/7), the share of time
+  asleep, the current draw. Touch cannot wake it (GPIO8 is not an RTC pin).
+
+The rest of this document is the original research.
 
 Originally research only. Written December 2026 against
 ESPHome 2026.10.2, ESP-IDF 6.1.0 and the ESPHome 2026.11 docs; ESPHome is now
