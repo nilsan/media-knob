@@ -1,0 +1,80 @@
+---
+# Zigbee side channel (experimental, branch `zigbee`): the knob joins the
+# Zigbee network as a sleepy end device next to Wi-Fi, so a dark knob can
+# later drop Wi-Fi and still hear from Home Assistant (docs/zigbee-design.md,
+# section 7). Add to the packages of your local config:
+#
+#   packages:
+#     media_knob: !include media-knob.yaml
+#     zigbee: !include common/zigbee.yaml
+#
+# On the ESP32 every non-internal sensor, binary sensor, switch and number
+# becomes a Zigbee endpoint as well (battery, USB power, boot button, Wake).
+# z2m/media-knob.mjs is the Zigbee2MQTT external converter that names them
+# (voltage, battery, usb_power, wake) and leaves out the boot button and
+# DAC Unmute. In HA, an automation turns Wake on when your player starts:
+#
+#   triggers:
+#     - trigger: media_player.started_playing
+#       target: {entity_id: media_player.your_player}
+#   actions:
+#     - action: switch.turn_on
+#       target: {entity_id: switch.media_knob_wake}
+
+zigbee:
+  id: zb
+  # End device that turns its receiver off between polls of its parent.
+  # The parent holds a message for a sleeping child for 7.68 s, so the poll
+  # interval must stay below that for HA's writes to arrive.
+  sleepy: true
+  polling_interval: ${zigbee_poll}
+  power_source: BATTERY
+  on_join:
+    - logger.log:
+        level: INFO
+        tag: zigbee
+        format: "Joined the Zigbee network"
+    # USB Power only changes on a plug or unplug, and its boot value never
+    # reached the Zigbee attribute. Send it again now that the knob is joined.
+    - lambda: |-
+        if (id(usb_power).has_state())
+          id(usb_power).publish_initial_state(id(usb_power).state);
+
+substitutions:
+  zigbee_poll: 3s
+
+# Zigbee refuses a Wi-Fi access point (and the captive portal needs one).
+wifi:
+  ap: !remove
+
+captive_portal: !remove
+
+# Push these on every change. With the default, the knob only reports what
+# Zigbee2MQTT set up reporting for, and USB Power stayed at its first value.
+sensor:
+  - id: !extend battery_voltage
+    report: force
+  - id: !extend battery_level
+    report: force
+
+binary_sensor:
+  - id: !extend usb_power
+    report: force
+
+# Written by Home Assistant (Zigbee2MQTT) to wake the knob, e.g. when music
+# starts elsewhere; the knob turns it off again once awake.
+switch:
+  - platform: template
+    id: zb_wake
+    name: "Wake"
+    icon: mdi:power-sleep
+    optimistic: true
+    cluster: on_off
+    on_turn_on:
+      - logger.log:
+          level: INFO
+          tag: zigbee
+          format: "Wake from Zigbee"
+      - script.execute: wake
+      - delay: 1s
+      - switch.turn_off: zb_wake
