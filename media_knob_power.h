@@ -19,6 +19,7 @@
 #include "esp_system.h"
 #include "driver/rtc_io.h"
 #include "esp_private/sleep_retention.h"
+#include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 #include <cstdio>
@@ -79,13 +80,16 @@ inline bool power_set_idle(bool idle) {
 
 // Knob lines (RTC pins): wake-up from deep sleep and from standby.
 constexpr uint64_t KNOB_WAKE_MASK = (1ULL << 6) | (1ULL << 7);
+// Touch controller INT (low while it reports a touch). Not an RTC pin: it
+// can wake light sleep (GPIO wake-up), never deep sleep.
+constexpr gpio_num_t TOUCH_WAKE_PIN = GPIO_NUM_8;
 
 // ---- standby (Zigbee build, docs/zigbee-design.md section 7): Wi-Fi is
 // off and the chip light-sleeps whenever every task is idle, waking for the
 // Zigbee polls and the ESPHome loop. A knob turn wakes it through ext1 on
 // the knob lines (RTC pins, idle high, a low pulse per detent); the PCNT
 // misses that detent, so the light-sleep exit callback looks at the wake
-// cause. Touch (GPIO8, not an RTC pin) cannot wake it.
+// cause. Touch (GPIO8, not an RTC pin) wakes it as a GPIO wake-up.
 // Needs CONFIG_FREERTOS_USE_TICKLESS_IDLE and CONFIG_PM_LIGHT_SLEEP_CALLBACKS.
 //
 // Spike instrumentation: each step leaves a mark in RTC memory, so a crash
@@ -94,6 +98,7 @@ constexpr uint64_t KNOB_WAKE_MASK = (1ULL << 6) | (1ULL << 7);
 static volatile uint32_t g_sleep_count = 0;  // light sleeps in this standby
 static volatile int64_t g_slept_us = 0;      // time spent in them
 static volatile bool g_knob_woke = false;    // ext1 ended a light sleep
+static volatile bool g_touch_woke = false;   // touch INT ended a light sleep
 static uint32_t g_standby_since_ms = 0;
 
 constexpr uint32_t STANDBY_MAGIC = 0x53544231;  // "STB1"
@@ -123,12 +128,18 @@ inline std::string standby_mark_at_boot() {
 }
 
 inline volatile bool &knob_woke() { return g_knob_woke; }
+inline volatile bool &touch_woke() { return g_touch_woke; }
 
 #if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
 static esp_err_t IRAM_ATTR on_light_sleep_exit(int64_t slept_us, void *) {
+  // Also called when the idle time was too short to sleep. The wake cause is
+  // then an old one (after a deep-sleep wake-up: still "knob").
+  if (slept_us <= 0) return ESP_OK;
   g_sleep_count = g_sleep_count + 1;
   g_slept_us = g_slept_us + slept_us;
-  if (esp_sleep_get_wakeup_causes() & BIT(ESP_SLEEP_WAKEUP_EXT1)) g_knob_woke = true;
+  const uint32_t causes = esp_sleep_get_wakeup_causes();
+  if (causes & BIT(ESP_SLEEP_WAKEUP_EXT1)) g_knob_woke = true;
+  if (causes & BIT(ESP_SLEEP_WAKEUP_GPIO)) g_touch_woke = true;
   return ESP_OK;
 }
 #endif
@@ -139,18 +150,33 @@ inline bool zigbee_retention_ok() {
          sleep_retention_is_module_attached(SLEEP_RETENTION_MODULE_802154_MAC);
 }
 
+// ESPHome's main loop: 16 ms is its default. In standby it would wake the CPU
+// 62 times a second. Intervals, delays and Zigbee events do not wait for it.
+constexpr uint32_t LOOP_MS = 16;
+constexpr uint32_t STANDBY_LOOP_MS = 1000;
+
 // Turn light sleep on or off. Light idle (power_set_idle(true)) should
 // already hold, so no CPU_FREQ_MAX lock keeps the chip awake.
 inline void standby_set(bool on, int max_mhz, int min_mhz) {
   Power &p = power();
   if (on == p.standby || !p.ok) return;
   p.standby = on;
+  esphome::App.set_loop_interval(on ? STANDBY_LOOP_MS : LOOP_MS);
   if (on) {
     g_knob_woke = false;
+    g_touch_woke = false;
     g_sleep_count = 0;
     g_slept_us = 0;
     g_standby_since_ms = esphome::millis();
     esp_sleep_enable_ext1_wakeup_io(KNOB_WAKE_MASK, ESP_EXT1_WAKEUP_ANY_LOW);
+    // A tap wakes it too. Without this the CPU only saw the INT pulse if it
+    // happened to be awake (Zigbee poll): the first tap was often lost.
+    // The touchscreen driver's interrupt is masked meanwhile: a level
+    // interrupt would fire for as long as INT stays low. Wake-up does not
+    // need it (the light-sleep exit callback sees the GPIO cause).
+    gpio_intr_disable(TOUCH_WAKE_PIN);
+    if (gpio_wakeup_enable(TOUCH_WAKE_PIN, GPIO_INTR_LOW_LEVEL) == ESP_OK)
+      esp_sleep_enable_gpio_wakeup();
 #if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
     static bool cbs = false;
     if (!cbs) {
@@ -170,6 +196,12 @@ inline void standby_set(bool on, int max_mhz, int min_mhz) {
   if (e != ESP_OK) ESP_LOGW(POWER_TAG, "Light sleep %s failed: %s", on ? "on" : "off", esp_err_to_name(e));
   if (!on) {
     esp_sleep_disable_ext1_wakeup_io(KNOB_WAKE_MASK);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    gpio_wakeup_disable(TOUCH_WAKE_PIN);
+    // gpio_wakeup_enable made it a level interrupt: back to the touchscreen
+    // driver's falling edge.
+    gpio_set_intr_type(TOUCH_WAKE_PIN, GPIO_INTR_NEGEDGE);
+    gpio_intr_enable(TOUCH_WAKE_PIN);
     // ext1 moved the knob lines to the RTC mux: back to the GPIO matrix
     // (PCNT).
     rtc_gpio_deinit(GPIO_NUM_6);
@@ -218,14 +250,18 @@ inline std::string standby_report(const char *why) {
   const uint32_t total_ms = esphome::millis() - g_standby_since_ms;
   const uint32_t slept_ms = (uint32_t) (g_slept_us / 1000);
   char buf[128];
-  snprintf(buf, sizeof buf, "%s after %u s: %u sleeps, %u %% asleep", why, (unsigned) (total_ms / 1000),
-           (unsigned) g_sleep_count, (unsigned) (total_ms ? (uint64_t) slept_ms * 100 / total_ms : 0));
+  snprintf(buf, sizeof buf, "%s after %u s: %u sleeps (%u/s), %u %% asleep", why, (unsigned) (total_ms / 1000),
+           (unsigned) g_sleep_count, (unsigned) (total_ms ? (uint64_t) g_sleep_count * 1000 / total_ms : 0), (unsigned) (total_ms ? (uint64_t) slept_ms * 100 / total_ms : 0));
   ESP_LOGI(POWER_TAG, "Standby ended, %s", buf);
   return buf;
 }
 
 // ---- last Spotify device, kept in RTC memory through deep sleep (lost on
 // power-off), for resuming after Spotify dropped the session.
+// Set before an empty-battery deep sleep, kept through it.
+static RTC_DATA_ATTR bool rtc_battery_empty = false;
+inline bool &battery_empty_flag() { return rtc_battery_empty; }
+
 static RTC_DATA_ATTR char rtc_last_source[64];
 
 inline void remember_source(const std::string &name) {
@@ -260,13 +296,24 @@ constexpr gpio_num_t BACKLIGHT_PIN = GPIO_NUM_5;
 inline bool woke_by_timer() { return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER; }
 
 // Early at boot: let LEDC drive the backlight pin again.
-inline void power_boot_release() { gpio_hold_dis(BACKLIGHT_PIN); }
+// ext1 leaves the knob lines on the RTC mux: back to the GPIO matrix (PCNT).
+inline void power_boot_release() {
+  gpio_hold_dis(BACKLIGHT_PIN);
+  rtc_gpio_deinit(GPIO_NUM_6);
+  rtc_gpio_deinit(GPIO_NUM_7);
+}
 
 // Right before deep_sleep.enter (which adds the timer): wake on the knob,
 // keep the backlight off.
 inline void power_prepare_deep_sleep() {
+  // From standby: light sleep off, and no touch wake-up left behind.
+  standby_set(false, 320, 40);
   esp_err_t e = esp_sleep_enable_ext1_wakeup_io(KNOB_WAKE_MASK, ESP_EXT1_WAKEUP_ANY_LOW);
   if (e != ESP_OK) ESP_LOGW(POWER_TAG, "Knob wake-up not set: %s", esp_err_to_name(e));
+  // Take the pin from LEDC and drive it low first: the hold freezes whatever
+  // level it has, and at 100 % brightness that is high.
+  gpio_set_level(BACKLIGHT_PIN, 0);
+  gpio_set_direction(BACKLIGHT_PIN, GPIO_MODE_OUTPUT);
   gpio_hold_en(BACKLIGHT_PIN);
 }
 

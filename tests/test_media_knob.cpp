@@ -333,6 +333,10 @@ static void test_screen() {
   CHECK(screen_level(59999, 60000, 300000) == Screen::ON);
   CHECK(screen_level(60000, 60000, 300000) == Screen::DIM);
   CHECK(screen_level(300000, 60000, 300000) == Screen::OFF);
+  // On USB (keep_on): never dims or goes off
+  CHECK(screen_level(60000, 60000, 300000, true) == Screen::ON);
+  CHECK(screen_level(UINT32_MAX, 60000, 300000, true) == Screen::ON);
+  CHECK(screen_level(300000, 60000, 300000, false) == Screen::OFF);
 
   CHECK(ring_opa(0, 1200, 800, 90) == 255);
   CHECK(ring_opa(1200, 1200, 800, 90) == 255);
@@ -354,6 +358,11 @@ static void test_battery() {
   CHECK(battery_pct(3.74f) == 20);
   CHECK(battery_pct(3.00f) == 0);
   CHECK(battery_pct(2.50f) == 0);
+  // 0 % is the board's cutoff (~3.40 V estimated), not the cell's empty.
+  CHECK(battery_pct(3.40f) == 0);
+  CHECK(battery_pct(3.425f) > 0 && battery_pct(3.425f) < 5);
+  // Calibrated USB rail (~4.55-4.7 V) vs a full cell (<= 4.2 V).
+  CHECK(on_usb(4.55f) && !on_usb(4.30f));
   int mid = battery_pct(3.755f);  // between 20 and 30
   CHECK(mid > 20 && mid < 30);
   int prev = -1;  // monotonic
@@ -405,6 +414,30 @@ static void test_start_cause() {
   CHECK(start_cause(StartKind::POWER_ON, NAN) == "Power on");
   CHECK(start_cause(StartKind::POWER_ON, 3.82f).rfind("Power switch at 3.82 V", 0) == 0);
   CHECK(start_cause(StartKind::POWER_ON, 3.30f).rfind("Battery empty at 3.30 V", 0) == 0);
+  {
+    // Empty guard: two readings below CRIT_VOLTS on battery.
+    BatteryGuard g;
+    CHECK(!g.update(3.45f));
+    CHECK(!g.update(3.40f));        // first low reading
+    CHECK(g.update(3.38f));         // second: empty
+    BatteryGuard n;                 // noise: one dip, then recovered
+    CHECK(!n.update(3.41f));
+    CHECK(!n.update(3.52f));
+    CHECK(!n.update(3.41f));
+    BatteryGuard r;                 // the end-of-charge climb counts too
+    CHECK(!r.update(3.40f));
+    CHECK(!r.update(3.46f));        // climbing, but below CRIT_CLEAR
+    CHECK(r.update(3.41f));
+    BatteryGuard u;                 // USB resets
+    CHECK(!u.update(3.40f));
+    CHECK(!u.update(4.60f));
+    CHECK(!u.update(3.40f));
+    CHECK(!u.update(NAN));
+    CHECK(battery_recovered(4.60f) && battery_recovered(3.55f) && battery_recovered(NAN));
+    CHECK(!battery_recovered(3.45f));
+  }
+  // The calibrated cutoff reading counts as "ran out", not the switch.
+  CHECK(start_cause(StartKind::POWER_ON, 3.40f).rfind("Battery empty at 3.40 V", 0) == 0);
   CHECK(start_cause(StartKind::POWER_ON, 4.40f) == "Power switch (was on USB)");
   CHECK(start_cause(StartKind::BROWNOUT, 3.78f).rfind("Brownout at 3.78 V", 0) == 0);
   CHECK(start_cause(StartKind::CRASH, 4.40f) == "Crash (was on USB)");
@@ -760,6 +793,17 @@ static void test_should_sleep() {
   CHECK(!should_sleep(t, AFTER, HOLD, TIMEOUT));
   CHECK(is_playing(PlayState::PLAYING) && is_playing(PlayState::BUFFERING));
   CHECK(!is_playing(PlayState::PAUSED) && !is_playing(PlayState::UNKNOWN));
+  // Long standby -> deep sleep: only on battery, 0 = never
+  CHECK(!standby_to_deep(35999999, 36000, false));
+  CHECK(standby_to_deep(36000000, 36000, false));
+  CHECK(!standby_to_deep(36000000, 36000, true));
+  CHECK(!standby_to_deep(UINT32_MAX, 0, false));
+  // A stale "playing" stops counting once HA has been gone for the grace time
+  CHECK(playing_now(PlayState::PLAYING, true, 0, 300000));
+  CHECK(playing_now(PlayState::PLAYING, true, 999999, 300000));
+  CHECK(playing_now(PlayState::PLAYING, false, 299999, 300000));
+  CHECK(!playing_now(PlayState::PLAYING, false, 300000, 300000));
+  CHECK(!playing_now(PlayState::PAUSED, true, 0, 300000));
 }
 
 static void test_tap_action() {

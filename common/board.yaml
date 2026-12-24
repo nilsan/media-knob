@@ -25,6 +25,10 @@
 # Not exposed: SD card (SDMMC CLK24 CMD25 D0-D3 20-23), IMU footprint
 # (QMI8658, I2C GPIO42/43, not populated), LCD TE (GPIO19).
 
+substitutions:
+  # "true" = the factory's way up; "false" turns picture and touch 180 degrees.
+  screen_mirror: "true"
+
 external_components:
   # Local copies of ESPHome's i2s_audio and deep_sleep, patched for the
   # ESP32-S31 (stock 2026.10.2 rejects or fails to build them). Path is relative to the main
@@ -63,10 +67,11 @@ display:
     data_rate: 40MHz
     invert_colors: true
     color_order: rgb
-    # Factory and vendor demos mirror X and Y (= 180 degrees)
+    # Factory and vendor demos mirror X and Y (= 180 degrees); display and
+    # touch must match (screen_mirror)
     transform:
-      mirror_x: true
-      mirror_y: true
+      mirror_x: ${screen_mirror}
+      mirror_y: ${screen_mirror}
       swap_xy: false
     auto_clear_enabled: false
     update_interval: never
@@ -83,8 +88,8 @@ touchscreen:
     # Skip the check: touches work once the chip has booted.
     skip_probe: true
     transform:
-      mirror_x: true
-      mirror_y: true
+      mirror_x: ${screen_mirror}
+      mirror_y: ${screen_mirror}
 
 sensor:
   # Not a quadrature encoder: one low pulse per detent on GPIO7 when turned
@@ -99,13 +104,33 @@ sensor:
     pin_up: GPIO7
     pin_down: GPIO6
 
+  # Raw ADC counts of the same pin (0-4095, 4095 = saturated, as on USB),
+  # for refitting battery_voltage against a multimeter.
+  - platform: adc
+    id: battery_adc_raw
+    name: "Battery ADC Raw"
+    pin:
+      number: GPIO55
+      allow_other_uses: true
+    attenuation: 0db
+    samples: 32  # no filter capacitor on the pin (schematic)
+    raw: true
+    unit_of_measurement: ""
+    device_class: ""
+    state_class: measurement
+    update_interval: 30s
+    accuracy_decimals: 0
+    entity_category: diagnostic
+
   - platform: adc
     id: battery_voltage
     name: "Battery Voltage"
-    pin: GPIO55
+    pin:
+      number: GPIO55
+      allow_other_uses: true
     # S31 ADC only supports 0 dB
     attenuation: 0db
-    samples: 8
+    samples: 32  # no filter capacitor on the pin (schematic)
     update_interval: 30s
     accuracy_decimals: 2
     filters:
@@ -115,8 +140,17 @@ sensor:
       # Fitted 2026-12-10 on the discharge test: 5.19 V raw just after
       # unplugging a fully charged cell = ~4.17 V -> x1.34. Check against
       # the shutdown voltage (~3.3-3.4 V) when the battery runs out.
-      # On USB this rail reads ~4.4 V (VBUS through a diode).
       - multiply: 1.34
+      # 2026-12-12: x1.34 alone reads high when low. Schematic: 15k/10k
+      # divider (pin = 0.4 x rail); the S31 ADC reads zero at mid-scale
+      # (raw ~= 2048 + 1087 x V(pin)), so a gain-only scale squeezes the
+      # range ~2x. This line is that model, fitted at the full cell: the
+      # reading's repeatable minimum before shutdown (3.77 by x1.34) maps to
+      # ~3.32 V, the 3.3 V buck's dropout. See docs/hardware.md. Refit with a
+      # multimeter and battery_adc_raw.
+      - calibrate_linear:
+          - 3.81 -> 3.40
+          - 4.17 -> 4.17
     entity_category: diagnostic
 
 binary_sensor:

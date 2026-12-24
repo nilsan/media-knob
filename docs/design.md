@@ -143,13 +143,15 @@ and "Level shows when unplugged". It updates with each reading (every
 divider and the S31's uncalibrated ADC. The factory divider constants
 (×1.667) read 5.0–5.2 V on battery, which a Li-ion cell can't be, so the
 scale was fitted on a discharge test instead: 5.19 V raw just after
-unplugging a full cell ≈ 4.17 V, giving ×1.34. On battery it now reads the
-cell voltage (≤ ~4.2 V); on USB the rail reads 4.36–4.42 V, so anything
-above 4.27 V counts as USB power. Check the scale when the battery runs flat: the
-last reading should be around 3.3–3.4 V, where the board stops.
+unplugging a full cell ≈ 4.17 V, giving ×1.34, and a second point where the
+board cut out (3.81 V on that scale) maps to 3.40 V. On battery it now reads
+the cell voltage (≤ ~4.2 V); on USB the rail reads 4.5–4.9 V, so anything
+above 4.32 V counts as USB power. No multimeter reading has confirmed the
+scale yet.
 
 The voltage maps to a charge estimate with a typical Li-ion curve
-(4.20 V = 100 %, 3.74 V = 20 %, 3.00 V = 0 %). Home Assistant gets a
+(4.20 V = 100 %, 3.74 V = 20 %), with 0 % at 3.40 V where the board cuts
+out. Home Assistant gets a
 **Battery** % entity (unknown while on USB) and a **USB Power** entity. The
 small red icon on screen appears below `battery_low_pct` (20 %) and goes
 away again at 25 % or when USB is plugged in (hysteresis, so it does not
@@ -188,6 +190,13 @@ goes off. Dimmed counts too: otherwise nothing happened for the 4 minutes
 between dim and off. A
 touch or turn during the peek turns it into a normal wake.
 
+**On USB power** the screen stays fully on (`usb_screen_on: "true"`), and
+plugging in lights a dark screen: within about 5 s while the screen was
+dimmed, up to 30 s (the battery reading interval) when it was off. After
+unplugging, the dim and off times start over. HA polling
+(`refresh_interval`) then also runs all the time while something is playing
+or paused. Set it to `"false"` for the same timeouts as on battery.
+
 ### Power (deep sleep and check-ins)
 
 After `sleep_after_s` (15 min) with the screen off, nothing playing
@@ -204,6 +213,25 @@ sleep (`go_sleep`, rule in `media_knob::should_sleep`). It wakes on:
   reading, gives HA 3 s to receive it, and sleeps again, about 10 s in
   all. If music is playing it stays up (dark, in light idle) like a normal
   session. If HA cannot be reached it gives up after 60 s.
+
+**Battery empty.** Two readings below 3.42 V (`BatteryGuard`) put the knob
+in deep sleep with no timer: only a knob turn wakes it, so after plugging in
+the charger, turn the knob. If the battery is still empty it shows the boot
+screen for a moment and sleeps again. An hourly check was tried and emptied
+the cell in about 5 h. Automatic light sleep leaves its own wake-up timer
+set, so the `deep_sleep` copy clears it (`clear_sleep_duration()`).
+
+**Zigbee build.** "Sleep" is standby instead (Wi-Fi off, light sleep, still on
+the Zigbee network; `common/zigbee.yaml`). ESPHome's main loop then runs once
+a second instead of every 16 ms, so it does not keep waking the CPU. After
+`deep_after_s` (10 h) of unbroken standby on battery the knob goes on to deep
+sleep without a timer: only a knob turn wakes it, with a full boot. Home
+Assistant's Wake switch and touch do nothing then, and plugging in USB charges
+it but does not light it.
+
+`media_knob_phy_fix.h` works around an ESP-IDF 6.1.0 bug in that build: the
+802.15.4 interrupt takes the PHY mutex and aborts if Wi-Fi holds it. The
+**PHY Guard** entity counts how often that would have happened ("saved").
 
 The backlight starts off at every boot (`restore_mode: ALWAYS_OFF`) and a
 normal start turns it on in `on_boot`; GPIO5 is held low through deep

@@ -12,7 +12,8 @@
 #                tap selects, swipe up, long press or ${picker_timeout}
 #                closes
 #   idle         dims after ${dim_after_s} s, off after ${off_after_s} s;
-#                the first touch or detent only wakes the screen
+#                the first touch or detent only wakes the screen;
+#                stays on while on USB power (usb_screen_on)
 #
 # Data: an HA media_player (the official Spotify integration), so it follows
 # Spotify on any device. Volume calls are sparse: at most one per
@@ -56,14 +57,22 @@ substitutions:
   # Screen
   dim_after_s: "60"
   off_after_s: "300"
+  # On USB power: keep the screen fully on, and light it when plugged in.
+  usb_screen_on: "true"
   # CPU clock while the screen is off (light idle); 320 MHz when awake.
   idle_mhz: "40"
+  # Lowest CPU clock while awake (light idle may drop to it).
+  awake_min_mhz: ${idle_mhz}
   # Deep sleep after this long with the screen off, nothing playing and no
   # USB; wakes on the knob, or every checkin_interval for a quiet check-in.
   sleep_after_s: "900"
   # What "sleep" means: go_deep (deep sleep). The Zigbee package sets
   # standby_enter (Wi-Fi off, light sleep, still on the Zigbee network).
   sleep_script: go_deep
+  # Run first in every wake-up, before the screen does anything. The
+  # Zigbee package sets standby_leave: a touch must end light sleep before
+  # LVGL draws (display DMA from PSRAM in light sleep crashed the chip).
+  wake_prep: wake_prep_none
   # Song change while the screen is dark: light it this long (0 = off).
   peek_ms: "10000"
   checkin_interval: 15min
@@ -208,8 +217,18 @@ esphome:
             u.artist_chars = ${artist_chars};
             sender().configure(${send_interval_ms}, ${settle_resend_ms},
                                ${echo_hold_ms});
-            power_init(320, ${idle_mhz});
+            power_init(320, ${awake_min_mhz});
             id(battery_voltage).update();  // for the boot screen at once
+            if (battery_empty_flag()) {
+              const float v = id(battery_voltage).state;
+              if (battery_recovered(v)) {
+                battery_empty_flag() = false;
+                ESP_LOGI("power", "Battery recovered: %.2f V", v);
+              } else {
+                ESP_LOGW("power", "Battery still empty: %.2f V, back to sleep", v);
+                id(battery_empty).execute(false);
+              }
+            }
             if (touch_retry_due(id(touch).is_failed())) {
               ESP_LOGW("media_knob", "Touch controller not found, restarting once");
               App.safe_reboot();
@@ -318,6 +337,11 @@ sensor:
       - lambda: |-
           using namespace media_knob;
           if (volts_worth_saving(id(last_volts), x)) id(last_volts) = x;
+          static BatteryGuard guard;
+          if (guard.update(x) && !battery_empty_flag()) {
+            ESP_LOGW("power", "Battery empty: %.2f V, deep sleep until charged", x);
+            id(battery_empty).execute(false);
+          }
           static BatteryAlarm alarm;
           bool was = alarm.low();
           bool low = alarm.update(x, ${battery_low_pct});
@@ -379,7 +403,9 @@ ota:
           media_knob::power_set_idle(false);
           media_knob::art_stop_and_wait(300);
     on_error:
-      - lambda: media_knob::art_set_running(true);
+      - lambda: |-
+          media_knob::art_set_running(true);
+          if (id(screen) == 2) id(idle_enter).execute();  // was dark: idle again
 
 # ------------------------------------------------------------------ logic
 script:
@@ -389,9 +415,12 @@ script:
     mode: queued
     max_runs: 3
     then:
+      - script.execute: ${wake_prep}
       - lambda: |-
           id(last_input) = millis();
           id(checkin) = false;  // someone is using it: a normal session
+          // The touch that woke the knob must not also act as a tap.
+          if (id(screen) != 0) id(swallow_until) = millis() + 800;
           id(peek_until) = 0;   // a touch or turn ends a song-change peek
       - if:
           condition:
@@ -455,27 +484,66 @@ script:
             lambda: return id(screen) == 2;
           then:
             - lvgl.pause:
-            # Panel controller to sleep (ST77916 0x10, display RAM kept):
-            # the backlight is off, this saves the controller's own draw.
-            - lambda: |-
-                static const uint8_t none = 0;
-                auto *d = id(lcd);
-                d->enable();
-                d->write_cmd_addr_data(8, 0x02, 24, 0x10 << 8, &none, 0);
-                d->disable();
-                media_knob::power().panel_asleep = true;
-                media_knob::power_set_idle(true);
+            - script.execute: panel_sleep
+            - lambda: media_knob::power_set_idle(true);
+
+  # Panel controller to sleep (ST77916 0x10, display RAM kept): the
+  # backlight is off, this saves the controller's own draw.
+  - id: panel_sleep
+    then:
+      - lambda: |-
+          static const uint8_t none = 0;
+          auto *d = id(lcd);
+          d->enable();
+          d->write_cmd_addr_data(8, 0x02, 24, 0x10 << 8, &none, 0);
+          d->disable();
+          media_knob::power().panel_asleep = true;
 
   - id: go_sleep
     mode: single
     then:
       - script.execute: ${sleep_script}
 
+  - id: wake_prep_none
+    then:
+      - lambda: return;
+
+  # Battery empty (BatteryGuard): deep sleep before the brownouts and the
+  # cell protection cut it. Only a knob turn wakes it (no timer: hourly
+  # checks emptied the cell in ~5 h). The boot then checks the battery: still
+  # empty shows the boot screen (Battery 0 %) for a moment and sleeps again;
+  # charged or on USB starts normally. `force` (tests): sleep on USB too.
+  - id: battery_empty
+    mode: single
+    parameters:
+      force: bool
+    then:
+      - lambda: media_knob::battery_empty_flag() = true;
+      - delay: 3s
+      # Plugged in meanwhile: stay up.
+      - lambda: |-
+          if (force) return;
+          id(battery_voltage).update();
+          if (media_knob::battery_recovered(id(battery_voltage).state)) {
+            ESP_LOGI("power", "Battery recovered, no deep sleep");
+            media_knob::battery_empty_flag() = false;
+            id(battery_empty).stop();
+          }
+      - lvgl.pause:
+      - script.execute: panel_sleep
+      - lambda: |-
+          ESP_LOGW("power", "Deep sleep (battery empty)");
+          media_knob::standby_mark(media_knob::STAGE_NONE);  // not a crash in standby
+          media_knob::power_prepare_deep_sleep();
+          id(deep).clear_sleep_duration();
+          id(deep).begin_sleep(true);
+
   - id: go_deep
     mode: single
     then:
       - lambda: |-
           ESP_LOGI("power", "Deep sleep: wake on the knob or in ${checkin_interval}");
+          media_knob::standby_mark(media_knob::STAGE_NONE);  // not a crash in standby
           media_knob::power_prepare_deep_sleep();
       - deep_sleep.enter: deep
 
@@ -821,6 +889,13 @@ script:
           id(list_timer).execute();
 
 interval:
+  # Battery: board.yaml reads every 30 s; also every 5 s on USB or with the
+  # screen on, so plugging in and unplugging show up quickly.
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (media_knob::on_usb(id(battery_voltage).state) || id(screen) != 2)
+            id(battery_voltage).update();
   # Volume: send (sparse + settle), take HA readback when idle, animate the
   # ring and the % bubble.
   - id: ui_tick
@@ -887,15 +962,17 @@ interval:
           if (!id(ui_ready)) return;
           const uint32_t now = millis();
           const Player &p = player();
-          const bool playing = is_playing(p.state);
+          const bool connected = api::global_api_server != nullptr &&
+                                 api::global_api_server->is_connected();
+          static uint32_t connected_ms = 0;
+          if (connected) connected_ms = now;
+          const bool playing = playing_now(p.state, connected, now - connected_ms, 300000);
           if (playing || id(screen) != 2) id(last_active) = now;
           if (playing) remember_source(p.source);
           if (id(checkin) && playing) {
             ESP_LOGI("power", "Check-in: music playing, staying up");
             id(checkin) = false;
           }
-          const bool connected = api::global_api_server != nullptr &&
-                                 api::global_api_server->is_connected();
           if (id(checkin) && id(report_ms) == 0 && connected &&
               p.state != PlayState::UNKNOWN) {
             id(battery_voltage).update();
@@ -913,16 +990,27 @@ interval:
           if (should_sleep(s, ${sleep_after_s} * 1000UL, 3000, 60000))
             id(go_sleep).execute();
 
-  # Screen: dim, then off. Brightening happens in `wake`.
+  # Screen: dim, then off. Brightening happens in `wake`. On USB it stays on
+  # (usb_screen_on); after unplugging the dim and off times start over.
   - interval: 1s
     then:
       - lambda: |-
           using namespace media_knob;
           if (!id(ui_ready)) return;
           splash_check(millis(), id(battery_voltage).state, ${battery_low_pct});
+          const bool keep_on = ${usb_screen_on} && on_usb(id(battery_voltage).state);
+          if (keep_on) {
+            id(last_input) = millis();
+            id(peek_until) = 0;  // a song-change peek stays on
+            // Not while going to sleep: the next tick after it lights up.
+            if (id(screen) != 0 && !id(${sleep_script}).is_running()) {
+              ESP_LOGI("power", "On USB power: screen on");
+              id(wake).execute();
+            }
+          }
           int lvl = (int) screen_level(millis() - id(last_input),
                                        ${dim_after_s} * 1000UL,
-                                       ${off_after_s} * 1000UL);
+                                       ${off_after_s} * 1000UL, keep_on);
           // A song-change peek ends: straight to off.
           if (id(peek_until) != 0 &&
               (int32_t) (millis() - id(peek_until)) >= 0) {
@@ -1167,7 +1255,7 @@ lvgl:
             width: 130
             height: 3
             min_value: 0
-            max_value: 130  # = PROGRESS_SCALE in media_knob_ui.h
+            max_value: 1000  # = PROGRESS_SCALE in media_knob_ui.h
             value: 0
             hidden: true
             clickable: false

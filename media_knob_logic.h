@@ -558,7 +558,9 @@ inline int step_index(int i, int delta, int count, bool *limit) {
 // ---------------------------------------------------------------- screen
 enum class Screen { ON = 0, DIM = 1, OFF = 2 };
 
-inline Screen screen_level(uint32_t idle_ms, uint32_t dim_after_ms, uint32_t off_after_ms) {
+// `keep_on`: on USB power with usb_screen_on, the screen never dims.
+inline Screen screen_level(uint32_t idle_ms, uint32_t dim_after_ms, uint32_t off_after_ms, bool keep_on = false) {
+  if (keep_on) return Screen::ON;
   if (idle_ms >= off_after_ms) return Screen::OFF;
   if (idle_ms >= dim_after_ms) return Screen::DIM;
   return Screen::ON;
@@ -598,6 +600,12 @@ struct SleepIn {
 
 inline bool is_playing(PlayState s) { return s == PlayState::PLAYING || s == PlayState::BUFFERING; }
 
+// The player state only counts while HA is connected, or for `grace_ms` after:
+// HA or Wi-Fi gone while music plays must not keep the knob up for ever.
+inline bool playing_now(PlayState s, bool connected, uint32_t since_connected_ms, uint32_t grace_ms) {
+  return is_playing(s) && (connected || since_connected_ms < grace_ms);
+}
+
 inline bool should_sleep(const SleepIn &s, uint32_t sleep_after_ms, uint32_t hold_ms, uint32_t timeout_ms) {
   if (s.usb || s.playing || !s.screen_off) return false;
   if (s.checkin) {
@@ -605,6 +613,11 @@ inline bool should_sleep(const SleepIn &s, uint32_t sleep_after_ms, uint32_t hol
     return s.since_boot_ms >= timeout_ms;
   }
   return s.idle_ms >= sleep_after_ms;
+}
+
+// Long standby on battery: time for deep sleep? after_s 0 = never.
+inline bool standby_to_deep(uint32_t standby_ms, uint32_t after_s, bool usb) {
+  return after_s > 0 && !usb && standby_ms / 1000 >= after_s;
 }
 
 // Volume ring brightness after the last knob turn: full for `hold_ms`, then
@@ -618,16 +631,18 @@ inline uint8_t ring_opa(uint32_t since_turn_ms, uint32_t hold_ms, uint32_t fade_
 
 // ---------------------------------------------------------------- battery
 // Rough Li-ion open-circuit curve (cell volts -> %), linear in between.
+// 0 % is where the board cuts out (~3.40 V, estimated), not the cell's
+// own empty point.
 // The board's battery_voltage reads the supply rail (empirically scaled, see
-// common/board.yaml): the cell voltage on battery (<= ~4.2 V), 4.36-4.42 V
-// on USB. The limit sits midway.
-constexpr float USB_VOLTS = 4.27f;
+// common/board.yaml): the cell voltage on battery (<= ~4.2 V), ~4.55-4.7 V
+// on USB. The limit leaves room for the noisier low end of the estimate.
+constexpr float USB_VOLTS = 4.32f;
 
 inline bool on_usb(float volts) { return volts > USB_VOLTS; }
 
 // -1 when unknown (NaN, zero, negative) or on USB.
 inline int battery_pct(float volts) {
-  static const float V[] = {3.00f, 3.45f, 3.68f, 3.74f, 3.77f, 3.79f, 3.82f, 3.87f, 3.92f, 4.00f, 4.10f, 4.20f};
+  static const float V[] = {3.40f, 3.45f, 3.68f, 3.74f, 3.77f, 3.79f, 3.82f, 3.87f, 3.92f, 4.00f, 4.10f, 4.20f};
   static const int P[] = {0, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
   const int n = sizeof V / sizeof V[0];
   if (std::isnan(volts) || volts <= 0.5f || on_usb(volts)) return -1;
@@ -685,6 +700,36 @@ inline std::string splash_battery_line(const BatteryView &v) {
   if (!v.known) return "";
   if (v.usb) return "On USB power";
   return "Battery " + std::to_string(v.pct) + " %";
+}
+
+// Battery empty guard. Near the end the 3.3 V regulator runs out of
+// headroom; the reading then bottoms out and climbs again (the ADC's own
+// supply sags) while the cell keeps falling, the screen flickers, and the
+// cell protection finally cuts the power until USB is plugged in. Two
+// readings below CRIT_VOLTS (calibrated) on battery, without one at
+// CRIT_CLEAR or more in between, mean: stop now (deep sleep).
+constexpr float CRIT_VOLTS = 3.42f;
+constexpr float CRIT_CLEAR = 3.50f;
+
+class BatteryGuard {
+ public:
+  // True once the battery counts as empty.
+  bool update(float volts) {
+    if (std::isnan(volts) || volts <= 0.5f) return below_ >= 2;
+    if (on_usb(volts)) below_ = 0;
+    else if (volts < CRIT_VOLTS) below_++;
+    else if (volts >= CRIT_CLEAR) below_ = 0;
+    return below_ >= 2;
+  }
+
+ private:
+  int below_{0};
+};
+
+// After an empty-battery deep sleep: may it start normally again?
+inline bool battery_recovered(float volts) {
+  if (std::isnan(volts) || volts <= 0.5f) return true;  // no reading: don't trap it
+  return on_usb(volts) || volts >= CRIT_CLEAR;
 }
 
 // Why the knob started, for the "Last Shutdown" entity. A cold start

@@ -23,6 +23,9 @@ on whichever device is playing: computer, phone, TV box or speaker.
 - The screen dims after 1 min and turns off after 5 min. With the screen off
   the knob idles at a low CPU clock to save battery; any touch or turn wakes
   it instantly. A new song lights the screen for 10 s (when dimmed or off).
+- On USB power the screen stays on (`usb_screen_on`).
+- The picture can be turned upside down, to move the USB socket to the other
+  end (`screen_mirror: "false"`).
 - After 15 min with nothing playing (on battery) it goes into deep sleep:
   turn the knob to wake it (touch can't). Every 15 min it wakes briefly,
   dark, to report the battery to Home Assistant and see if music plays.
@@ -61,8 +64,8 @@ What the firmware uses:
 | Power | Li-ion battery (800 mAh according to a buyer), TP4055 charger, on/off slide switch, USB-C |
 
 The board also has a DAC with a 3.5 mm line-out jack (no built-in
-speaker), a PDM microphone and a microSD slot; this firmware doesn't use
-them. The full pin map, with the evidence
+speaker), a PDM microphone and SD storage inside the case; this firmware
+doesn't use them. The full pin map, with the evidence
 for each pin, is in [docs/hardware.md](docs/hardware.md).
 
 The USB-C port only carries data to the ESP32 in one orientation: flipped,
@@ -212,6 +215,7 @@ flash on every 0.02 V change, at most once a minute.
 | `media-knob.yaml` | the device: settings, inputs, scripts, screen layout |
 | `source_ha.yaml` | the Home Assistant side: attributes read and actions called |
 | `media_knob_logic.h` | pure logic, tested on the computer (volume, art crop/scale, playlist parsing, …) |
+| `media_knob_power.h`, `media_knob_phy_fix.h` | power states; Zigbee radio crash workaround |
 | `media_knob_ui.h`, `media_knob_art.h` | screen code and the album-art task |
 | `common/` | board support: chip, Wi-Fi/API/OTA, display, touch, knob, haptics |
 | `components/` | `drv2605` haptics, `knob_pcnt` encoder, `media_knob_art` build deps, and `i2s_audio` and `deep_sleep` (ESPHome's, patched for the ESP32-S31) |

@@ -44,6 +44,21 @@ substitutions:
   zigbee_poll: 3s
   # "Sleep" (after sleep_after_s dark and quiet) is standby, not deep sleep.
   sleep_script: standby_enter
+  wake_prep: standby_leave
+  # Test only: end each standby after this many seconds (0 = never), to
+  # run many standby cycles unattended.
+  standby_test_s: "0"
+  # After this long in standby on battery: deep sleep (0 = never). Then only a
+  # knob turn wakes it (a full boot); HA and touch cannot.
+  deep_after_s: "36000"
+
+# The 802.15.4 interrupt must not take the PHY mutex (media_knob_phy_fix.h).
+esphome:
+  includes:
+    - media_knob_phy_fix.h
+  build_flags:
+    - "-Wl,--wrap=esp_phy_enable"
+    - "-Wl,--wrap=esp_phy_disable"
 
 # Standby: the chip light-sleeps by itself whenever all tasks are idle
 # (tickless idle); the callbacks count the sleeps for the Standby sensor.
@@ -52,8 +67,15 @@ esp32:
     sdkconfig_options:
       CONFIG_FREERTOS_USE_TICKLESS_IDLE: y
       CONFIG_PM_LIGHT_SLEEP_CALLBACKS: y
-      # Spike: lock statistics for the Standby report.
-      CONFIG_PM_PROFILING: y
+      # Test: idle-task aborts (assert) since tickless idle; tolerate a
+      # slight oversleep instead of failing the tick-step check.
+      CONFIG_PM_LIGHTSLEEP_TICK_OVERFLOW_PROTECTION: y
+      # Power the CPU down and half-sleep the PSRAM in light sleep. Both were
+      # also tried off (2026-12-12): no fewer faults.
+      CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP: y
+      CONFIG_PM_SLP_SPIRAM_HALFSLEEP_ENABLED: y
+      # This task now also closes the PHY (media_knob_phy_fix.h).
+      CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH: "3072"
 
 # Zigbee refuses a Wi-Fi access point (and the captive portal needs one).
 # Standby turns Wi-Fi off on purpose: no restart for a missing connection.
@@ -68,25 +90,40 @@ captive_portal: !remove
 
 # Push these on every change. With the default, the knob only reports what
 # Zigbee2MQTT set up reporting for, and USB Power stayed at its first value.
+#
+# Endpoints are pinned: ESPHome numbers them in definition order, so a new
+# entity (Battery ADC Raw) shifted everything and z2m/media-knob.mjs read
+# the raw counts as the voltage. Layout: 1 voltage, boot button, DAC unmute;
+# 2 battery %, USB power; 3 Wake; 4 raw ADC.
 sensor:
   - id: !extend battery_voltage
     report: force
+    endpoint: 1
   - id: !extend battery_level
     report: force
+    endpoint: 2
+  - id: !extend battery_adc_raw
+    endpoint: 4
 
 binary_sensor:
   - id: !extend usb_power
     report: force
+    endpoint: 2
+  - id: !extend boot_button
+    endpoint: 1
 
 # Written by Home Assistant (Zigbee2MQTT) to wake the knob, e.g. when music
 # starts elsewhere; the knob turns it off again once awake.
 switch:
+  - id: !extend dac_unmute
+    endpoint: 1
   - platform: template
     id: zb_wake
     name: "Wake"
     icon: mdi:power-sleep
     optimistic: true
     cluster: on_off
+    endpoint: 3
     on_turn_on:
       - logger.log:
           level: INFO
@@ -108,6 +145,17 @@ text_sensor:
     entity_category: diagnostic
     update_interval: never
 
+  # Evidence for media_knob_phy_fix.h: "saved" counts the crashes it prevented.
+  - platform: template
+    id: phy_guard
+    name: "PHY Guard"
+    icon: mdi:shield-check
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      if (media_knob::power().standby) return {};
+      return media_knob::phy_fix_report();
+
 script:
   # Wi-Fi off and light sleep allowed; Zigbee stays joined, so HA can still
   # wake the knob (Wake switch) and the knob still reports its battery.
@@ -120,7 +168,8 @@ script:
       - if:
           condition:
             lambda: |-
-              return !media_knob::power().standby && id(screen) == 2 && millis() > 120000;
+              return media_knob::power().ok && !media_knob::power().standby &&
+                     id(screen) == 2 && millis() > 120000;
           then:
             - lambda: |-
                 media_knob::standby_mark(media_knob::STAGE_ENTERING);
@@ -142,6 +191,29 @@ script:
                 media_knob::standby_set(true, 320, ${idle_mhz});
                 media_knob::standby_mark(media_knob::STAGE_SLEEPING);
 
+  # First step of every wake-up (wake_prep): a touch lands here while the
+  # chip still light-sleeps; leave standby before the screen draws. A wake-up
+  # while standby is still being entered cancels it.
+  - id: standby_leave
+    then:
+      - if:
+          condition:
+            script.is_running: standby_enter
+          then:
+            - script.stop: standby_enter
+            - wifi.enable:
+            - lambda: |-
+                media_knob::standby_mark(media_knob::STAGE_NONE);
+                ESP_LOGI("power", "Standby cancelled");
+                id(standby_text).publish_state("cancelled");
+      - if:
+          condition:
+            lambda: return media_knob::power().standby;
+          then:
+            - script.execute:
+                id: standby_exit
+                why: touch
+
   - id: standby_exit
     mode: single
     parameters:
@@ -154,16 +226,36 @@ script:
             - lambda: |-
                 media_knob::standby_mark(media_knob::STAGE_LEAVING);
                 media_knob::pm_locks_capture();
-                media_knob::standby_set(false, 320, ${idle_mhz});
+                media_knob::standby_set(false, 320, ${awake_min_mhz});
                 id(knob).resume();
                 id(loop_watch).start_poller();
                 id(ui_tick).start_poller();
                 id(standby_text).publish_state(media_knob::standby_report(why.c_str()));
             - wifi.enable:
             - lambda: media_knob::standby_mark(media_knob::STAGE_NONE);
-            # Spike: the lock table, once the HA log connection is back.
-            - delay: 30s
-            - lambda: media_knob::pm_locks_log();
+            - script.execute: locks_log
+
+  # Second stage of a long standby. The voltage can be 30 s old: read it
+  # again, so a knob that was just plugged in stays up.
+  - id: standby_deep
+    mode: single
+    then:
+      - lambda: |-
+          using namespace media_knob;
+          id(battery_voltage).update();
+          if (on_usb(id(battery_voltage).state)) return;
+          ESP_LOGI("power", "Long standby: deep sleep, wake on the knob only");
+          standby_mark(STAGE_NONE);  // not a crash in standby
+          power_prepare_deep_sleep();
+          id(deep).clear_sleep_duration();
+          id(deep).begin_sleep(true);
+
+  # Spike: the lock table, once the HA log connection is back.
+  - id: locks_log
+    mode: restart
+    then:
+      - delay: 30s
+      - lambda: media_knob::pm_locks_log();
 
 interval:
   # A knob turn in standby (ext1 wake-up), and once after boot: did the
@@ -188,3 +280,39 @@ interval:
                 id: standby_exit
                 why: knob
             - script.execute: wake
+      - if:
+          condition:
+            lambda: |-
+              return ${standby_test_s} > 0 && media_knob::power().standby &&
+                     millis() - media_knob::g_standby_since_ms > ${standby_test_s} * 1000UL;
+          then:
+            - script.execute:
+                id: standby_exit
+                why: test
+            - script.execute: wake
+      - if:
+          condition:
+            lambda: return media_knob::power().standby && media_knob::touch_woke();
+          then:
+            - script.execute:
+                id: standby_exit
+                why: tap
+            - script.execute: wake
+      # Anything else that turned the screen on (a touch) must end standby
+      # too, or the screen is on with Wi-Fi off and the encoder suspended.
+      - if:
+          condition:
+            lambda: return media_knob::power().standby && id(screen) != 2;
+          then:
+            - script.execute:
+                id: standby_exit
+                why: touch
+      # Last, so a wake-up in this pass wins.
+      - if:
+          condition:
+            lambda: |-
+              return media_knob::power().standby &&
+                     media_knob::standby_to_deep(millis() - media_knob::g_standby_since_ms, ${deep_after_s},
+                                                 media_knob::on_usb(id(battery_voltage).state));
+          then:
+            - script.execute: standby_deep

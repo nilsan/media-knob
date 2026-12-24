@@ -108,8 +108,13 @@ bool DeepSleepComponent::prepare_to_sleep_() {
 
 void DeepSleepComponent::deep_sleep_() {
   // Timer wakeup - all variants support this
-  if (this->sleep_duration_.has_value())
+  if (this->sleep_duration_.has_value()) {
     esp_sleep_enable_timer_wakeup(*this->sleep_duration_);
+  } else {
+    // media-knob: automatic light sleep leaves its own timer wake-up set,
+    // which would end the deep sleep at once.
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+  }
 
     // Single pin wakeup (ext0) - ESP32, S2, S3 only
 #if !defined(USE_ESP32_VARIANT_ESP32C2) && !defined(USE_ESP32_VARIANT_ESP32C3) && \

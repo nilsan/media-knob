@@ -131,6 +131,8 @@ class DeepSleepComponent final : public Component {
  public:
   /// Set the duration in ms the component should sleep once it's in deep sleep mode.
   void set_sleep_duration(uint32_t time_ms) { this->sleep_duration_ = uint64_t(time_ms) * 1000; }
+  /// media-knob: no timer wake-up for the next deep sleep, only the pins.
+  void clear_sleep_duration() { this->sleep_duration_.reset(); }
 #if defined(USE_ESP32)
   /** Set the pin to wake up to on the ESP32 once it's in deep sleep mode.
    * Use the inverted property to set the wakeup level.

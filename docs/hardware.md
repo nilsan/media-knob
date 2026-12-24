@@ -76,11 +76,32 @@ Notes:
   upper/lower resistor). Raw readings: GPIO55 = 4049 on USB power. GPIO44 with the internal pull-up against its
   100k pull-down = 2185 (≈1.76 V if full scale is 3.3 V, which implies a plausible ~87k pull-up; a 2.0 V full scale would
   need ~210k). With ~3.3 V full scale, ×2.5 would give an impossible 8.1 V rail; ×1.667 gives 5.44 V on USB. So
-  `board.yaml` uses `multiply: 1.6667` (10k upper / 15k lower). The schematic text reads as R6 15k on top. The
+  `board.yaml` first used `multiply: 1.6667` (10k upper / 15k lower; now a fitted scale, see design.md "Battery"). The schematic text reads as R6 15k on top. The
   labels don't match the BOM, and the firmware plus measurement win.
 - On USB the reading sits near ADC saturation (5.4-5.5 V). On battery (3.0-4.2 V) the pin sees 1.8-2.5 V, well in
   range. Not yet checked on battery. Calibrate against a multimeter if accuracy matters.
 - No charge-status GPIO exists (TP4055 CHRG is not routed to the ESP).
+
+### From Guition's schematics (2026-12-12)
+
+Guition's download package for the board (`JC3636F118_knob_EN.zip`, folder `6-Schematic diagram`) has the
+schematics; they correct parts of the inference above:
+
+- Divider: R6 15k from the "5V" rail to BATT_ADC (GPIO55), R63 10k to GND, no capacitor: the pin sees 0.4 x
+  the rail (x2.5). It measures the system rail, not the cell.
+- Power path: TP4055 charger (U6, R_PROG 1.6k, about 625 mA), its CHRG pin tied to GND (no charge LED, no
+  status signal anywhere). VBUS reaches the rail through a DSK34 Schottky; a P-FET (SI2301, gate on VBUS)
+  disconnects the cell while USB is present, so on USB the rail is VBUS minus the diode (~4.6-4.7 V) and the
+  ADC cannot see the cell or the charge state. The side switch cuts the rail after this (charging continues
+  when switched off).
+- No battery protection IC on the board (any protection is in the cell pack). Connector MX1.25.
+- 3.3 V comes from a TLV62569 buck converter on the rail. Below about 3.35-3.4 V cell it runs at 100 % duty and
+  3.3 V follows the cell down until the ESP32 browns out.
+- The S31 ADC (0 dB only, no eFuse calibration used) behaves as zero at mid-scale: with ESPHome's raw x 3.3/4095,
+  raw ~= 2048 + 1087 x V(pin). One point (full cell 4.17 V = raw 3862) fixes the gain; the model then puts the
+  repeatable minimum of the reading before shutdown (raw ~3491) at a 3.32 V rail, the buck's dropout, and USB at
+  4.59 V. `board.yaml` implements this line (x1.34, then calibrate_linear 3.81 -> 3.40, 4.17 -> 4.17).
+  Refit with a multimeter and the "Battery ADC Raw" sensor.
 
 ## LCD
 
