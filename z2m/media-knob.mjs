@@ -23,10 +23,11 @@ const fzAnalog = {
     type: ["attributeReport", "readResponse"],
     convert: (model, msg) => {
         const v = msg.data.presentValue;
-        if (typeof v !== "number" || Number.isNaN(v)) return;
+        if (typeof v !== "number") return;
+        // ESPHome sends NaN for Battery % while on USB: unknown in HA.
+        if (msg.endpoint.ID === 2) return {battery: Number.isNaN(v) ? null : Math.round(v)};
+        if (Number.isNaN(v)) return;
         if (msg.endpoint.ID === 1) return {voltage: Math.round(v * 100) / 100};
-        // ESPHome sends NaN for Battery % while on USB, skipped above.
-        if (msg.endpoint.ID === 2) return {battery: Math.round(v)};
     },
 };
 

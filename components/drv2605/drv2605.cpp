@@ -158,6 +158,14 @@ void DRV2605Component::stop() {
   this->set_mode_(L::MODE_INTERNAL_TRIGGER);
 }
 
+void DRV2605Component::standby() {
+  if (!this->ready_("standby")) return;
+  if (this->set_mode_(L::MODE_STANDBY))
+    ESP_LOGD(TAG, "Standby");
+  else
+    ESP_LOGW(TAG, "I2C write failed while entering standby");
+}
+
 void DRV2605Component::set_rtp(float level) {
   if (!this->ready_("set_rtp")) return;
   uint8_t v = L::rtp_from_level(level);

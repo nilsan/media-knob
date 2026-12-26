@@ -223,11 +223,21 @@ set, so the `deep_sleep` copy clears it (`clear_sleep_duration()`).
 
 **Zigbee build.** "Sleep" is standby instead (Wi-Fi off, light sleep, still on
 the Zigbee network; `common/zigbee.yaml`). ESPHome's main loop then runs once
-a second instead of every 16 ms, so it does not keep waking the CPU. After
-`deep_after_s` (10 h) of unbroken standby on battery the knob goes on to deep
+a second instead of every 16 ms, and the screen, sleep, refresh, LVGL and mDNS
+timers stop, so they do not keep waking the CPU
+(`media_knob_mdns_pause.h`). After
+`deep_after_s` (1 h) of unbroken standby on battery the knob goes on to deep
 sleep without a timer: only a knob turn wakes it, with a full boot. Home
 Assistant's Wake switch and touch do nothing then, and plugging in USB charges
-it but does not light it.
+it but does not light it. The **Standby** report (length, light sleeps, share
+asleep, battery voltage) waits in RTC memory and is published 30 s after the
+next boot.
+
+**Unused parts.** The haptic driver goes to its standby mode before standby and
+deep sleep (the next effect leaves it). Sound is not used: the DAC stays muted
+and its clock lines, and the microphone's, are held low so both chips stay in
+their own power-down. The DAC's supply itself cannot be switched off in
+firmware (its regulator's enable is tied to its input).
 
 `media_knob_phy_fix.h` works around an ESP-IDF 6.1.0 bug in that build: the
 802.15.4 interrupt takes the PHY mutex and aborts if Wi-Fi holds it. The

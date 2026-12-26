@@ -259,6 +259,7 @@ globals:
   - id: last_volts
     type: float
     restore_value: true
+    update_interval: 30s  # the readings come every 30 s
     initial_value: "NAN"
   - id: checkin           # this boot is a timer wake-up from deep sleep
     type: bool
@@ -372,6 +373,8 @@ binary_sensor:
     id: usb_power
     name: "USB Power"
     device_class: plug
+    # Without it the first value after a boot never reaches Zigbee.
+    trigger_on_initial_state: true
     entity_category: diagnostic
 
 touchscreen:
@@ -534,6 +537,7 @@ script:
       - lambda: |-
           ESP_LOGW("power", "Deep sleep (battery empty)");
           media_knob::standby_mark(media_knob::STAGE_NONE);  // not a crash in standby
+          id(haptic).standby();
           media_knob::power_prepare_deep_sleep();
           id(deep).clear_sleep_duration();
           id(deep).begin_sleep(true);
@@ -544,6 +548,7 @@ script:
       - lambda: |-
           ESP_LOGI("power", "Deep sleep: wake on the knob or in ${checkin_interval}");
           media_knob::standby_mark(media_knob::STAGE_NONE);  // not a crash in standby
+          id(haptic).standby();
           media_knob::power_prepare_deep_sleep();
       - deep_sleep.enter: deep
 
@@ -891,7 +896,8 @@ script:
 interval:
   # Battery: board.yaml reads every 30 s; also every 5 s on USB or with the
   # screen on, so plugging in and unplugging show up quickly.
-  - interval: 5s
+  - id: battery_tick
+    interval: 5s
     then:
       - lambda: |-
           if (media_knob::on_usb(id(battery_voltage).state) || id(screen) != 2)
@@ -941,7 +947,8 @@ interval:
 
   # Make HA poll Spotify while awake and playing/paused (it polls only
   # every ~30 s by itself). Skipped right after an action's own refresh.
-  - interval: ${refresh_interval}
+  - id: refresh_tick
+    interval: ${refresh_interval}
     then:
       - lambda: |-
           using namespace media_knob;
@@ -955,7 +962,8 @@ interval:
 
   # Deep sleep decision (media_knob::should_sleep). A check-in sends a fresh
   # battery reading once HA is connected and the player state is known.
-  - interval: 2s
+  - id: sleep_tick
+    interval: 2s
     then:
       - lambda: |-
           using namespace media_knob;
@@ -992,7 +1000,8 @@ interval:
 
   # Screen: dim, then off. Brightening happens in `wake`. On USB it stays on
   # (usb_screen_on); after unplugging the dim and off times start over.
-  - interval: 1s
+  - id: screen_tick
+    interval: 1s
     then:
       - lambda: |-
           using namespace media_knob;

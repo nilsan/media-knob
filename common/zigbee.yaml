@@ -50,15 +50,18 @@ substitutions:
   standby_test_s: "0"
   # After this long in standby on battery: deep sleep (0 = never). Then only a
   # knob turn wakes it (a full boot); HA and touch cannot.
-  deep_after_s: "36000"
+  deep_after_s: "3600"
 
-# The 802.15.4 interrupt must not take the PHY mutex (media_knob_phy_fix.h).
+# The 802.15.4 interrupt must not take the PHY mutex (media_knob_phy_fix.h),
+# and mDNS must not keep the chip awake in standby (media_knob_mdns_pause.h).
 esphome:
   includes:
     - media_knob_phy_fix.h
+    - media_knob_mdns_pause.h
   build_flags:
     - "-Wl,--wrap=esp_phy_enable"
     - "-Wl,--wrap=esp_phy_disable"
+    - "-Wl,--wrap=esp_timer_create"
 
 # Standby: the chip light-sleeps by itself whenever all tasks are idle
 # (tickless idle); the callbacks count the sleeps for the Standby sensor.
@@ -187,6 +190,14 @@ script:
                 // the CPU every tick: no light sleep while they run.
                 id(loop_watch).stop_poller();
                 id(ui_tick).stop_poller();
+                // Nothing to do in standby: each would only end a sleep.
+                id(screen_tick).stop_poller();
+                id(sleep_tick).stop_poller();
+                id(battery_tick).stop_poller();
+                id(refresh_tick).stop_poller();
+                id(lv).stop_poller();
+                media_knob::mdns_timer_run(false);
+                id(haptic).standby();
                 id(knob).suspend();
                 media_knob::standby_set(true, 320, ${idle_mhz});
                 media_knob::standby_mark(media_knob::STAGE_SLEEPING);
@@ -230,6 +241,12 @@ script:
                 id(knob).resume();
                 id(loop_watch).start_poller();
                 id(ui_tick).start_poller();
+                id(screen_tick).start_poller();
+                id(sleep_tick).start_poller();
+                id(battery_tick).start_poller();
+                id(refresh_tick).start_poller();
+                id(lv).start_poller();
+                media_knob::mdns_timer_run(true);
                 id(standby_text).publish_state(media_knob::standby_report(why.c_str()));
             - wifi.enable:
             - lambda: media_knob::standby_mark(media_knob::STAGE_NONE);
@@ -246,6 +263,7 @@ script:
           if (on_usb(id(battery_voltage).state)) return;
           ESP_LOGI("power", "Long standby: deep sleep, wake on the knob only");
           standby_mark(STAGE_NONE);  // not a crash in standby
+          standby_report_keep(id(battery_voltage).state);
           power_prepare_deep_sleep();
           id(deep).clear_sleep_duration();
           id(deep).begin_sleep(true);
@@ -259,7 +277,7 @@ script:
 
 interval:
   # A knob turn in standby (ext1 wake-up), and once after boot: did the
-  # previous boot end inside standby?
+  # previous boot end inside standby, or in deep sleep after one?
   - interval: 250ms
     then:
       - lambda: |-
@@ -271,6 +289,9 @@ interval:
               ESP_LOGW("power", "%s", m.c_str());
               id(standby_text).publish_state(m);
             }
+            // Always take it, so an old report cannot show up later.
+            const std::string r = media_knob::standby_report_take();
+            if (m.empty() && !r.empty()) id(standby_text).publish_state(r);
           }
       - if:
           condition:
@@ -297,6 +318,18 @@ interval:
             - script.execute:
                 id: standby_exit
                 why: tap
+            - script.execute: wake
+      # Plugged in (seen at the next 30 s reading): the screen stays on with
+      # USB, and screen_tick, which does that, is stopped in standby.
+      - if:
+          condition:
+            lambda: |-
+              return media_knob::power().standby && ${usb_screen_on} &&
+                     media_knob::on_usb(id(battery_voltage).state);
+          then:
+            - script.execute:
+                id: standby_exit
+                why: usb
             - script.execute: wake
       # Anything else that turned the screen on (a touch) must end standby
       # too, or the screen is on with Wi-Fi off and the encoder suspended.

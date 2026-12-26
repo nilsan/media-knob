@@ -13,30 +13,29 @@
 #   boot_button    binary_sensor on the BOOT key (GPIO61, active low)
 #   backlight      monochromatic light on GPIO5 (LEDC 20 kHz)
 #   backlight_pwm  the LEDC output behind `backlight`
-#   i2s_bus        I2S bus for the PCM5100A DAC (BCK 53, WS 51)
-#   dac_speaker    i2s_audio speaker on i2s_bus (DOUT 52), PCM5100A line out
-#   dac_unmute     switch, PCM5100A XSMT (GPIO50): ON = unmuted
-#   i2s_mic_bus    second I2S port for the PDM microphone (clk GPIO39)
-#   mic            PDM microphone (data GPIO37)
+#   dac_unmute     switch, PCM5100A XSMT (GPIO50): ON = unmuted. Off, sound is
+#                  not used; kept because Zigbee endpoint 1 includes it
 #   battery_voltage  sensor, supply rail voltage in V (empirical scale x1.34, see below)
 #   buzzer_pwm     LEDC output on GPIO44 (buzzer footprint, may be unpopulated)
 #
 # Not here: DRV2605 haptics -> common/haptics.yaml (uses i2c_bus).
 # Not exposed: SD card (SDMMC CLK24 CMD25 D0-D3 20-23), IMU footprint
-# (QMI8658, I2C GPIO42/43, not populated), LCD TE (GPIO19).
+# (QMI8658, I2C GPIO42/43, not populated), LCD TE (GPIO19). The DAC (BCK 53,
+# WS 51, DIN 52) and the PDM microphone (clk 39, data 37) are not used:
+# audio_pins_off() in media_knob_power.h holds their clocks low.
 
 substitutions:
   # "true" = the factory's way up; "false" turns picture and touch 180 degrees.
   screen_mirror: "true"
 
 external_components:
-  # Local copies of ESPHome's i2s_audio and deep_sleep, patched for the
-  # ESP32-S31 (stock 2026.10.2 rejects or fails to build them). Path is relative to the main
+  # Local copy of ESPHome's deep_sleep, patched for the
+  # ESP32-S31 (stock 2026.10.2 fails to build it). Path is relative to the main
   # config, i.e. the repository root.
   - source:
       type: local
       path: components
-    components: [i2s_audio, knob_pcnt, deep_sleep]
+    components: [knob_pcnt, deep_sleep]
 
 i2c:
   - id: i2c_bus
@@ -192,34 +191,5 @@ switch:
     id: dac_unmute
     name: "DAC Unmute"
     pin: GPIO50
-    restore_mode: ALWAYS_ON
+    restore_mode: ALWAYS_OFF
     entity_category: config
-
-i2s_audio:
-  - id: i2s_bus
-    i2s_lrclk_pin: GPIO51
-    i2s_bclk_pin: GPIO53
-  - id: i2s_mic_bus
-    # PDM clock goes on the WS/LRCLK line
-    i2s_lrclk_pin: GPIO39
-
-speaker:
-  - platform: i2s_audio
-    id: dac_speaker
-    i2s_audio_id: i2s_bus
-    dac_type: external
-    i2s_dout_pin: GPIO52
-    channel: stereo
-    sample_rate: 48000
-    bits_per_sample: 16bit
-
-microphone:
-  - platform: i2s_audio
-    id: mic
-    i2s_audio_id: i2s_mic_bus
-    adc_type: external
-    pdm: true
-    i2s_din_pin:
-      number: GPIO37
-      ignore_strapping_warning: true
-    channel: left

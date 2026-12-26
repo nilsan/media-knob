@@ -43,6 +43,8 @@ class DRV2605Component : public Component, public i2c::I2CDevice {
   void play_sequence(const std::vector<SeqItem> &items) { this->play_sequence(items.data(), items.size()); }
   /// Stop playback (sequence or RTP) and return to internal-trigger mode.
   void stop();
+  /// Low-power standby (about 4 uA instead of 0.5 mA); the next play leaves it.
+  void standby();
   /// Real-time playback: constant drive at level 0..1 until stop() or the next play().
   void set_rtp(float level);
   /// Start a non-blocking auto-calibration; results are logged.

@@ -256,6 +256,22 @@ inline std::string standby_report(const char *why) {
   return buf;
 }
 
+// The report of a standby that ended in deep sleep: Wi-Fi is off then, so it
+// waits in RTC memory (kept through deep sleep, cleared by any other reset)
+// for the next boot to publish it.
+static RTC_DATA_ATTR char rtc_standby_report[160];
+
+inline void standby_report_keep(float volts) {
+  snprintf(rtc_standby_report, sizeof rtc_standby_report, "%s, %.2f V", standby_report("deep sleep").c_str(), volts);
+}
+
+// The kept report, once ("" if there is none).
+inline std::string standby_report_take() {
+  const std::string r(rtc_standby_report);
+  rtc_standby_report[0] = '\0';
+  return r;
+}
+
 // ---- last Spotify device, kept in RTC memory through deep sleep (lost on
 // power-off), for resuming after Spotify dropped the session.
 // Set before an empty-battery deep sleep, kept through it.
@@ -297,10 +313,27 @@ inline bool woke_by_timer() { return esp_sleep_get_wakeup_cause() == ESP_SLEEP_W
 
 // Early at boot: let LEDC drive the backlight pin again.
 // ext1 leaves the knob lines on the RTC mux: back to the GPIO matrix (PCNT).
+inline void audio_pins_off();
 inline void power_boot_release() {
+  audio_pins_off();
   gpio_hold_dis(BACKLIGHT_PIN);
   rtc_gpio_deinit(GPIO_NUM_6);
   rtc_gpio_deinit(GPIO_NUM_7);
+}
+
+// Sound is not used. The DAC's supply cannot be switched off (its regulator's
+// enable is tied to its input), but it powers itself down while its clocks
+// stand still, and so does the microphone. Floating lines could look like
+// clocks, so hold them low, also through light and deep sleep.
+inline void audio_pins_off() {
+  // DAC WS, DIN, BCK; microphone clock.
+  for (const gpio_num_t pin : {GPIO_NUM_51, GPIO_NUM_52, GPIO_NUM_53, GPIO_NUM_39}) {
+    gpio_hold_dis(pin);
+    gpio_reset_pin(pin);
+    gpio_set_level(pin, 0);
+    gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+    if (gpio_hold_en(pin) != ESP_OK) ESP_LOGW(POWER_TAG, "GPIO%d not held low", (int) pin);
+  }
 }
 
 // Right before deep_sleep.enter (which adds the timer): wake on the knob,
