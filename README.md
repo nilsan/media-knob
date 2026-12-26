@@ -218,7 +218,7 @@ flash on every 0.02 V change, at most once a minute.
 | `media_knob_power.h`, `media_knob_phy_fix.h` | power states; Zigbee radio crash workaround |
 | `media_knob_ui.h`, `media_knob_art.h` | screen code and the album-art task |
 | `common/` | board support: chip, Wi-Fi/API/OTA, display, touch, knob, haptics |
-| `components/` | `drv2605` haptics, `knob_pcnt` encoder, `media_knob_art` build deps, and `i2s_audio` and `deep_sleep` (ESPHome's, patched for the ESP32-S31) |
+| `components/` | `drv2605` haptics, `knob_pcnt` encoder, `media_knob_art` build deps, and `deep_sleep` (ESPHome's, patched for the ESP32-S31) |
 | `tests/` | host tests: `sh tests/run.sh` (needs `g++`) |
 | `docs/` | [design and internals](docs/design.md), [hardware](docs/hardware.md), [threading](docs/threading.md) |
 
@@ -241,8 +241,8 @@ assistant, working from my ideas, testing and feedback on the real device.
 
 ## License
 
-[MPL-2.0](LICENSE), except `components/i2s_audio/` and
-`components/deep_sleep/`, modified copies of ESPHome's components, which keep
-[ESPHome's license](components/i2s_audio/LICENSE)
+[MPL-2.0](LICENSE), except `components/deep_sleep/`, a modified copy of
+ESPHome's component, which keeps
+[ESPHome's license](components/deep_sleep/LICENSE)
 (C++ GPL-3.0, Python MIT). ESPHome itself is GPL-3.0 for its C++ code, so
 compiled firmware falls under the GPL-3.0.

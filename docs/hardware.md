@@ -121,10 +121,10 @@ schematics; they correct parts of the inference above:
 
 - ESPHome 2026.11.3 (developed on 2026.10.2), `framework: esp-idf` version `6.1.0` (native ESP-IDF toolchain, downloaded to
   `~/.cache/esphome/idf` on first build). ESPHome warns that this is not the recommended version. That is expected.
-- `components/i2s_audio` is a copy of ESPHome 2026.10.2's `i2s_audio` with ESP32-S31 added to `I2S_PORTS`
-  (2, from `I2S_LL_INST_NUM`) and `PDM_VARIANTS`. Stock ESPHome rejects `i2s_audio` on the S31. Drop the
-  override once upstream adds the S31. `board.yaml` loads it via `external_components` (path relative to the
-  main config dir, the repository root).
+- Sound is not used, so the firmware has no audio components. Stock ESPHome 2026.10.2 rejects `i2s_audio` on the S31;
+  to use sound, copy that component and add the ESP32-S31 to `I2S_PORTS` (2, from `I2S_LL_INST_NUM`) and
+  `PDM_VARIANTS` (a patched copy is in the git history, up to commit 071c90f), and remove `audio_pins_off()`
+  from `media_knob_power.h`.
 - Secrets: ESPHome resolves `!secret` in an included file from `secrets.yaml` next to that file, falling back to
   `secrets.yaml` next to the main config, i.e. the repository root.
 - Package items are extended in a project with `- id: !extend <id>` (e.g. turning on `scan:` for `i2c_bus`).
