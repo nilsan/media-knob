@@ -45,6 +45,8 @@ class DRV2605Component : public Component, public i2c::I2CDevice {
   void stop();
   /// Low-power standby (about 4 uA instead of 0.5 mA); the next play leaves it.
   void standby();
+  /// Write standby again and read it back. True if the chip confirms it.
+  bool confirm_standby();
   /// Real-time playback: constant drive at level 0..1 until stop() or the next play().
   void set_rtp(float level);
   /// Start a non-blocking auto-calibration; results are logged.

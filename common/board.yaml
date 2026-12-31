@@ -19,10 +19,10 @@
 #   buzzer_pwm     LEDC output on GPIO44 (buzzer footprint, may be unpopulated)
 #
 # Not here: DRV2605 haptics -> common/haptics.yaml (uses i2c_bus).
-# Not exposed: SD card (SDMMC CLK24 CMD25 D0-D3 20-23), IMU footprint
+# Not exposed: SD memory chip (SDMMC CLK24 CMD25 D0-D3 20-23), IMU footprint
 # (QMI8658, I2C GPIO42/43, not populated), LCD TE (GPIO19). The DAC (BCK 53,
 # WS 51, DIN 52) and the PDM microphone (clk 39, data 37) are not used:
-# audio_pins_off() in media_knob_power.h holds their clocks low.
+# unused_pins_low() in media_knob_power.h holds their clocks low.
 
 substitutions:
   # "true" = the factory's way up; "false" turns picture and touch 180 degrees.

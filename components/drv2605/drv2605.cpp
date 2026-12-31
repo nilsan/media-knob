@@ -166,6 +166,13 @@ void DRV2605Component::standby() {
     ESP_LOGW(TAG, "I2C write failed while entering standby");
 }
 
+bool DRV2605Component::confirm_standby() {
+  this->mode_ = 0xFF;  // write it even if we think it is set
+  this->standby();
+  uint8_t mode = 0;
+  return this->read_byte(L::REG_MODE, &mode) && (mode & L::MODE_STANDBY) != 0;
+}
+
 void DRV2605Component::set_rtp(float level) {
   if (!this->ready_("set_rtp")) return;
   uint8_t v = L::rtp_from_level(level);

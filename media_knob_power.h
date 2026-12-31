@@ -22,6 +22,7 @@
 #include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include "media_knob_sd.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -259,10 +260,11 @@ inline std::string standby_report(const char *why) {
 // The report of a standby that ended in deep sleep: Wi-Fi is off then, so it
 // waits in RTC memory (kept through deep sleep, cleared by any other reset)
 // for the next boot to publish it.
-static RTC_DATA_ATTR char rtc_standby_report[160];
+static RTC_DATA_ATTR char rtc_standby_report[240];
 
-inline void standby_report_keep(float volts) {
-  snprintf(rtc_standby_report, sizeof rtc_standby_report, "%s, %.2f V", standby_report("deep sleep").c_str(), volts);
+inline void standby_report_keep(float volts, const std::string &parts) {
+  snprintf(rtc_standby_report, sizeof rtc_standby_report, "%s, %.2f V, %s", standby_report("deep sleep").c_str(), volts,
+           parts.c_str());
 }
 
 // The kept report, once ("" if there is none).
@@ -307,16 +309,35 @@ inline bool touch_retry_due(bool touch_failed) {
 // Pins: backlight PWM (held low while asleep) and the knob lines, which
 // idle high through the board's 10k pull-ups and pulse low per detent.
 constexpr gpio_num_t BACKLIGHT_PIN = GPIO_NUM_5;
+// Lines to the display and touch controllers. Both stay powered in deep
+// sleep, where unheld pins float: a floating reset can restart a sleeping
+// chip, floating inputs cost current. Idle level: chip select and resets
+// high, clock and data low.
+constexpr gpio_num_t TOUCH_RESET_PIN = GPIO_NUM_9;
+constexpr gpio_num_t I2C_SCL_PIN = GPIO_NUM_10;
+constexpr gpio_num_t I2C_SDA_PIN = GPIO_NUM_11;
+struct HeldPin {
+  gpio_num_t pin;
+  uint32_t level;
+};
+constexpr HeldPin SLEEP_PINS[] = {
+    {GPIO_NUM_13, 1},      // LCD CS: first, so the display ignores the rest
+    {GPIO_NUM_18, 1},      // LCD reset
+    {TOUCH_RESET_PIN, 1},  // touch reset
+    {GPIO_NUM_12, 0},      // LCD clock
+    {GPIO_NUM_14, 0}, {GPIO_NUM_15, 0}, {GPIO_NUM_16, 0}, {GPIO_NUM_17, 0},  // LCD data
+};
 
 // True when this boot is a timer wake-up (a quiet check-in).
 inline bool woke_by_timer() { return esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER; }
 
 // Early at boot: let LEDC drive the backlight pin again.
 // ext1 leaves the knob lines on the RTC mux: back to the GPIO matrix (PCNT).
-inline void audio_pins_off();
+inline void unused_pins_low();
 inline void power_boot_release() {
-  audio_pins_off();
+  unused_pins_low();
   gpio_hold_dis(BACKLIGHT_PIN);
+  for (const HeldPin &p : SLEEP_PINS) gpio_hold_dis(p.pin);
   rtc_gpio_deinit(GPIO_NUM_6);
   rtc_gpio_deinit(GPIO_NUM_7);
 }
@@ -325,9 +346,9 @@ inline void power_boot_release() {
 // enable is tied to its input), but it powers itself down while its clocks
 // stand still, and so does the microphone. Floating lines could look like
 // clocks, so hold them low, also through light and deep sleep.
-inline void audio_pins_off() {
-  // DAC WS, DIN, BCK; microphone clock.
-  for (const gpio_num_t pin : {GPIO_NUM_51, GPIO_NUM_52, GPIO_NUM_53, GPIO_NUM_39}) {
+inline void unused_pins_low() {
+  // DAC WS, DIN, BCK; microphone clock; SD memory clock (media_knob_sd.h).
+  for (const gpio_num_t pin : {GPIO_NUM_51, GPIO_NUM_52, GPIO_NUM_53, GPIO_NUM_39, GPIO_NUM_24}) {
     gpio_hold_dis(pin);
     gpio_reset_pin(pin);
     gpio_set_level(pin, 0);
@@ -336,9 +357,36 @@ inline void audio_pins_off() {
   }
 }
 
+// Touch controller (CST816D) to its real sleep mode; only a reset ends it,
+// which the driver does at boot. Touch cannot wake deep sleep anyway. Reset
+// it first, so it starts from a known state, then send the command. Sent soon
+// after the reset, it only takes effect once the chip has started (measured:
+// still answering 20 ms later, silent after 200 ms). Asleep it no longer
+// answers on I2C. Returns the result for the report.
+constexpr uint8_t TOUCH_CHIP_ID = 0xA7, TOUCH_SLEEP = 0xE5;
+template<typename Touch> inline const char *touch_sleep(Touch *touch) {
+  uint8_t id = 0;
+  bool found = false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    gpio_set_level(TOUCH_RESET_PIN, 0);
+    esphome::delay(10);
+    gpio_set_level(TOUCH_RESET_PIN, 1);
+    esphome::delay(200);
+    if (!touch->read_byte(TOUCH_CHIP_ID, &id) || !touch->write_byte(TOUCH_SLEEP, 0x03)) continue;
+    found = true;
+    esphome::delay(200);
+    if (!touch->read_byte(TOUCH_CHIP_ID, &id)) return "touch asleep";
+  }
+  ESP_LOGW(POWER_TAG, "Touch controller not put to sleep");
+  return found ? "touch still answers" : "touch not found";
+}
+
 // Right before deep_sleep.enter (which adds the timer): wake on the knob,
-// keep the backlight off.
-inline void power_prepare_deep_sleep() {
+// keep the backlight off, touch controller asleep. The display must already
+// be asleep (panel_sleep) and LVGL paused. Returns the state of the parts that
+// stay powered, for the Standby report.
+template<typename Touch, typename Haptic>
+inline std::string power_prepare_deep_sleep(Touch *touch, Haptic *haptic) {
   // From standby: light sleep off, and no touch wake-up left behind.
   standby_set(false, 320, 40);
   esp_err_t e = esp_sleep_enable_ext1_wakeup_io(KNOB_WAKE_MASK, ESP_EXT1_WAKEUP_ANY_LOW);
@@ -348,6 +396,24 @@ inline void power_prepare_deep_sleep() {
   gpio_set_level(BACKLIGHT_PIN, 0);
   gpio_set_direction(BACKLIGHT_PIN, GPIO_MODE_OUTPUT);
   gpio_hold_en(BACKLIGHT_PIN);
+  std::string parts = touch_sleep(touch);
+  parts += haptic->confirm_standby() ? ", haptic asleep" : ", haptic NOT asleep";
+  // A chip holding a line low would draw 1.5 mA through its 2.2k pull-up.
+  if (!gpio_get_level(I2C_SCL_PIN) || !gpio_get_level(I2C_SDA_PIN)) parts += ", I2C line LOW";
+  parts += std::string(", ") + sd_text();
+  for (const HeldPin &p : SLEEP_PINS) {
+    gpio_set_level(p.pin, p.level);
+    gpio_reset_pin(p.pin);  // from SPI back to a plain GPIO, pulled up
+    gpio_set_level(p.pin, p.level);
+    gpio_set_direction(p.pin, GPIO_MODE_OUTPUT);
+    if (gpio_hold_en(p.pin) != ESP_OK) parts += ", GPIO" + std::to_string((int) p.pin) + " NOT held";
+  }
+  // A dip on its reset line above would have woken the touch controller.
+  uint8_t id = 0;
+  esphome::delay(200);
+  if (touch->read_byte(TOUCH_CHIP_ID, &id)) parts += ", touch AWAKE after pin hold";
+  ESP_LOGI(POWER_TAG, "Before deep sleep: %s", parts.c_str());
+  return parts;
 }
 
 // esp_reset_reason() as a StartKind (media_knob_logic.h).

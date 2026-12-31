@@ -263,8 +263,8 @@ script:
           if (on_usb(id(battery_voltage).state)) return;
           ESP_LOGI("power", "Long standby: deep sleep, wake on the knob only");
           standby_mark(STAGE_NONE);  // not a crash in standby
-          standby_report_keep(id(battery_voltage).state);
-          power_prepare_deep_sleep();
+          const std::string parts = power_prepare_deep_sleep(id(touch), id(haptic));
+          standby_report_keep(id(battery_voltage).state, parts);
           id(deep).clear_sleep_duration();
           id(deep).begin_sleep(true);
 

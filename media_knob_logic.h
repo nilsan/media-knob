@@ -1201,4 +1201,28 @@ inline Browser &browser() {
   return b;
 }
 
+// ---- SD commands (media_knob_sd.h)
+// CRC7 of an SD command frame (polynomial x^7 + x^3 + 1).
+inline uint8_t sd_crc7(const uint8_t *data, int len) {
+  uint8_t crc = 0;
+  for (int i = 0; i < len; i++) {
+    for (int b = 7; b >= 0; b--) {
+      const int x = ((crc >> 6) ^ (data[i] >> b)) & 1;
+      crc = (uint8_t) ((crc << 1) & 0x7F);
+      if (x) crc ^= 0x09;
+    }
+  }
+  return crc;
+}
+
+// The 6 bytes of command `index` with its argument, CRC and end bit.
+inline void sd_frame(uint8_t index, uint32_t arg, uint8_t out[6]) {
+  out[0] = (uint8_t) (0x40 | index);
+  out[1] = (uint8_t) (arg >> 24);
+  out[2] = (uint8_t) (arg >> 16);
+  out[3] = (uint8_t) (arg >> 8);
+  out[4] = (uint8_t) arg;
+  out[5] = (uint8_t) ((sd_crc7(out, 5) << 1) | 1);
+}
+
 }  // namespace media_knob

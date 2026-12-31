@@ -143,7 +143,11 @@ esphome:
     - media_knob_logic.h
     - media_knob_ui.h
     - media_knob_art.h
+    - media_knob_sd.h
     - media_knob_power.h
+    - media_knob_psram_off.h
+  build_flags:
+    - "-Wl,--wrap=pmu_sleep_start"  # media_knob_psram_off.h
   # Park the art task before any restart (OTA end, HA restart button).
   on_shutdown:
     - lambda: media_knob::art_stop_and_wait(300);
@@ -155,6 +159,11 @@ esphome:
         - lambda: |-
             media_knob::power_boot_release();
             id(checkin) = media_knob::woke_by_timer();
+    # The unused SD memory chip to its standby, once per power-on.
+    - priority: -200
+      then:
+        - delay: 5s
+        - lambda: media_knob::sd_to_standby();
     # After LVGL has built its widgets. Nothing touches LVGL before
     # ui_ready is set here.
     - priority: -100
@@ -537,8 +546,7 @@ script:
       - lambda: |-
           ESP_LOGW("power", "Deep sleep (battery empty)");
           media_knob::standby_mark(media_knob::STAGE_NONE);  // not a crash in standby
-          id(haptic).standby();
-          media_knob::power_prepare_deep_sleep();
+          media_knob::power_prepare_deep_sleep(id(touch), id(haptic));
           id(deep).clear_sleep_duration();
           id(deep).begin_sleep(true);
 
@@ -548,8 +556,7 @@ script:
       - lambda: |-
           ESP_LOGI("power", "Deep sleep: wake on the knob or in ${checkin_interval}");
           media_knob::standby_mark(media_knob::STAGE_NONE);  // not a crash in standby
-          id(haptic).standby();
-          media_knob::power_prepare_deep_sleep();
+          media_knob::power_prepare_deep_sleep(id(touch), id(haptic));
       - deep_sleep.enter: deep
 
   - id: knob_step

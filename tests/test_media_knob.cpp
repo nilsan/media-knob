@@ -820,6 +820,17 @@ static void test_tap_action() {
   CHECK(tap_action(PlayState::UNKNOWN, src, "Phone") == TapAction::TOGGLE);
 }
 
+static void test_sd_frame() {
+  uint8_t f[6];
+  sd_frame(0, 0, f);  // the well-known CMD0 and CMD8 frames
+  CHECK(f[0] == 0x40 && f[4] == 0x00 && f[5] == 0x95);
+  sd_frame(8, 0x1AA, f);
+  CHECK(f[0] == 0x48 && f[3] == 0x01 && f[4] == 0xAA && f[5] == 0x87);
+  // This board's memory chip: its CID, with the CRC it sent.
+  const uint8_t cid[15] = {0x00, 0x30, 0x00, 0x41, 0x50, 0x50, 0x53, 0x44, 0x00, 0xAB, 0x00, 0x01, 0x18, 0x01, 0xA4};
+  CHECK(((sd_crc7(cid, 15) << 1) | 1) == 0xF1);
+}
+
 int main() {
   test_should_sleep();
   test_tap_action();
@@ -851,6 +862,7 @@ int main() {
   test_art_zoom_crop();
   test_refresh();
   test_bands();
+  test_sd_frame();
   if (failures) {
     std::printf("test_media_knob: %d failure(s)\n", failures);
     return 1;

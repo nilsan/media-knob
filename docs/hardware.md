@@ -51,7 +51,7 @@ or the factory log confirms them, but not exercised by our firmware; **guess** =
 | PDM mic DATA | 37 (strapping pin) | SCH, VND, HW as above | **verified** (data flows) |
 | Battery / supply ADC | 55 (ADC2 ch5) | SCH (10k/15k divider on BATT_ADC), FW constants 10000.0/15000.0, HW raw readings: ×1.667 | strong inference (reads 5.44 V on USB, see below) |
 | Buzzer (N-FET Q2) | 44 | SCH (`BUZZER` net); population unknown | guess |
-| SDMMC CLK / CMD | 24 / 25 | SCH, VND; LOG `TF Card : SDSC 480MB` | strong |
+| SDMMC CLK / CMD | 24 / 25 | SCH, VND; LOG `TF Card : SDSC 480MB`; HW: identified over CMD/CLK | **verified**: a 480 MB SD chip ("APPSD", made 2026-04) is inside, always powered; the case has no card opening |
 | SDMMC D0..D3 | 20, 21, 22, 23 | SCH, VND | strong |
 | IMU QMI8658 I2C SDA / SCL | 42 / 43 | SCH: footprint "shipment without installation"; LOG bus 1 scan empty; HW: GPIO42 ADC reads 0, so the 2.2k pull-ups are not fitted either | **verified** not populated |
 | USB D-/D+ | native USB-Serial/JTAG | SCH, HW (flash + log over /dev/ttyACM0) | **verified** |
@@ -123,7 +123,7 @@ schematics; they correct parts of the inference above:
   `~/.cache/esphome/idf` on first build). ESPHome warns that this is not the recommended version. That is expected.
 - Sound is not used, so the firmware has no audio components. Stock ESPHome 2026.10.2 rejects `i2s_audio` on the S31;
   to use sound, copy that component and add the ESP32-S31 to `I2S_PORTS` (2, from `I2S_LL_INST_NUM`) and
-  `PDM_VARIANTS` (a patched copy is in the git history, up to commit 071c90f), and remove `audio_pins_off()`
+  `PDM_VARIANTS` (a patched copy is in the git history, up to commit 071c90f), and remove `unused_pins_low()`
   from `media_knob_power.h`.
 - Secrets: ESPHome resolves `!secret` in an included file from `secrets.yaml` next to that file, falling back to
   `secrets.yaml` next to the main config, i.e. the repository root.

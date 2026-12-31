@@ -234,7 +234,15 @@ asleep, battery voltage) waits in RTC memory and is published 30 s after the
 next boot.
 
 **Unused parts.** The haptic driver goes to its standby mode before standby and
-deep sleep (the next effect leaves it). Sound is not used: the DAC stays muted
+deep sleep (the next effect leaves it). Before deep sleep the touch controller
+goes to its own sleep mode (only the reset at boot ends it), and the display
+and touch lines are held at their idle level (chip select and resets high,
+clock and data low). The PSRAM's supply is switched off
+(`media_knob_psram_off.h`; ESP-IDF 6.1.0 leaves it on). The board also has an SD
+memory chip that nothing uses: it is identified once per power-on, which puts it
+in its stand-by state, and its clock is held low (`media_knob_sd.h`). The
+Standby report ends with what the touch controller, haptic driver, I2C lines and
+memory chip answered just before deep sleep. Sound is not used: the DAC stays muted
 and its clock lines, and the microphone's, are held low so both chips stay in
 their own power-down. The DAC's supply itself cannot be switched off in
 firmware (its regulator's enable is tied to its input).
